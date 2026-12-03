@@ -144,8 +144,6 @@ class TasksPage(BasePage):
             result[key] = int(digits or 0)
         return result
 
-    def flash_text(self, category: str = "success") -> str:
-        return self.text(f"flash-{category}")
-
-    def all_flash_text(self) -> str:
-        return " ".join(element.text for element in self.all("flash-success") + self.all("flash-error"))
+    # ``flash_text`` et ``all_flash_text`` sont fournis par BasePage : les mêmes
+    # messages flash sont affichés sur toutes les pages (inscription, connexion,
+    # liste des tâches), et leur lecture est résiliente aux éléments périmés.
