@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Erreur {{ code }}{% endblock %}
+{% block content %}
+<section class="card narrow" data-testid="error-page">
+  <h1>Erreur {{ code }}</h1>
+  <p>{{ message }}</p>
+  <a class="btn btn-primary" href="{{ url_for('index') }}" data-testid="error-home">Retour à l'accueil</a>
+</section>
+{% endblock %}

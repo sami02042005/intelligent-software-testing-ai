@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}To-Do List{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-content">
+    <a class="brand" href="{{ url_for('index') }}" data-testid="brand">✓ To-Do List</a>
+    {% if current_user %}
+    <nav class="nav" data-testid="main-nav">
+      <span class="nav-user" data-testid="current-user">{{ current_user['email'] }}</span>
+      <form method="post" action="{{ url_for('logout') }}" class="inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-light" data-testid="logout-button">Déconnexion</button>
+      </form>
+    </nav>
+    {% endif %}
+  </div>
+</header>
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flash-stack" data-testid="flash-messages">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}" data-testid="flash-{{ category }}">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <div class="container">Application cible — Projet Tests Logiciels 2026-2027</div>
+</footer>
+</body>
+</html>

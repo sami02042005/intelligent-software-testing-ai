@@ -1,0 +1,21 @@
+# Dépendances du projet — versions testées lors de la validation
+# Installation : pip install -r requirements.txt
+
+# Application cible To-Do List (Flask + SQLite)
+Flask==3.1.3
+
+# Plateforme intelligente de test (interface Streamlit)
+streamlit==1.68.0
+
+# Configuration sécurisée (.env)
+python-dotenv==1.2.4
+
+# IA générative : SDK officiel Google Gen AI (Gemini)
+google-genai==3.7.0
+
+# Automatisation des tests et exécution
+selenium==4.54.0
+pytest==9.2.0
+
+# Rapports et tableaux de bord
+pandas==3.1.2
