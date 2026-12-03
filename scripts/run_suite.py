@@ -23,7 +23,7 @@ from config.settings import SUITES
 from istai.database import runs as run_repo
 from istai.database.connection import connect, init_db
 from istai.database.seed import ensure_seeded
-from istai.services.execution_service import detect_browsers, run_suite
+from istai.services.execution_service import detect_browsers, run_suite, suite_nodes
 
 
 def main() -> int:
@@ -41,6 +41,8 @@ def main() -> int:
     try:
         ensure_seeded(conn)
         conn.commit()
+        nodes = suite_nodes(args.suite)
+        print(f"Scénarios de la suite : {len(nodes)}")
         run_id = run_suite(conn, args.suite, browser=args.browser, triggered_by="cli")
         run = run_repo.get_run(conn, run_id)
         print(f"\nExécution #{run_id} — suite {SUITES[args.suite]} — navigateur {args.browser}")
@@ -48,8 +50,12 @@ def main() -> int:
         print(f"Total   : {run['total']} | réussis : {run['passed']} | échecs : {run['failed']} "
               f"| erreurs : {run['errors']} | ignorés : {run['skipped']}")
         print(f"Durée   : {run['duration']:.1f} s")
+        print(f"Rapport : data/runs/run_{run_id}.xml")
+        print(f"Journal : data/runs/run_{run_id}.log")
         anomalies = [row for row in run_repo.list_anomalies(conn, only_open=True) if row["run_id"] == run_id]
         print(f"Anomalies détectées : {len(anomalies)}")
+        for anomaly in anomalies:
+            print(f"  - [{anomaly['severity']}] {anomaly['title']}")
     finally:
         conn.close()
     return 0

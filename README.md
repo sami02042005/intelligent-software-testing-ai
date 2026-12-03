@@ -185,7 +185,7 @@ intelligent-software-testing-ai/
 │   ├── export_test_cases.py      # Export JSON/CSV en ligne de commande
 │   ├── run_suite.py              # Exécute une suite depuis la ligne de commande
 │   └── smoke_test_ui.py          # Vérifie le rendu des 9 pages sans navigateur
-├── tests/                        # 158 tests unitaires et d'intégration
+├── tests/                        # 179 tests unitaires et d'intégration
 └── docs/
     ├── RAPPORT.md                # Rapport de conception et de réalisation
     ├── GUIDE_SOUTENANCE.md       # Déroulé de la démonstration en 10 minutes
@@ -450,6 +450,9 @@ Champs obligatoires présents dans les exports :
 | « Enregistrement des cas de test a échoué » (`PersistenceError`) | Base SQLite verrouillée ou illisible | Fermer l'autre instance, vérifier `data/platform.db` |
 | `INTERNALERROR` au lancement des suites Selenium | Ancien bug `report.failed()` (propriété appelée comme méthode) | Corrigé : `report.failed`. Les échecs sont des `FAILED` normaux, les captures sont écrites dans `data/screenshots` |
 | « Navigateur chrome indisponible » (tests `skipped`) | Chrome/chromedriver (ou Firefox/geckodriver) absent du PATH | Installer le navigateur puis relancer : Chrome fournit automatiquement son driver via Selenium Manager |
+| `AttributeError: 'RegisterPage' object has no attribute 'all_flash_text'` | Ancienne duplication des helpers de messages flash dans `TasksPage` | Corrigé : `flash_text`/`all_flash_text` sont dans `BasePage`, donc sur toutes les pages |
+| `StaleElementReferenceException` | La page se réaffiche entre la localisation et l'action | Corrigé : chaque interaction relocalise l'élément (4 tentatives bornées) |
+| `run_suite` exécute moins de tests que `pytest` | Seuls les cas validés reliés à un `automation_id` étaient exécutés | Corrigé : la suite entière est exécutée (option « Exécuter toute la suite », cochée par défaut) |
 | « La réponse JSON est incomplète » (`reason=truncated`) | Réponse coupée avant la fin | La plateforme rejoue l'appel avec un budget doublé ; sinon augmenter `GEMINI_MAX_OUTPUT_TOKENS` ou réduire le nombre de cas |
 | « Le JSON est mal formé … ligne L, colonne C » (`reason=syntax`) | Souvent un guillemet double non échappé dans une valeur | Réparation automatique demandée ; le prompt interdit désormais les guillemets doubles |
 | « … ne contient pas les champs obligatoires » (`reason=field`) | Cas incomplet | Réparation automatique ; si elle échoue, aucune écriture (pas de cas partiel) |
@@ -480,7 +483,7 @@ Toutes les vérifications ci-dessous ont été exécutées sur le code livré :
 | Moteur d'exécution (cible isolée + pytest + JUnit + persistance) | ✅ exécuté : résultats et statuts écrits en base |
 | 4 suites réellement implémentées | ✅ 62 tests collectés par pytest |
 | Les 9 pages Streamlit s'affichent sans erreur | ✅ `python scripts\smoke_test_ui.py` |
-| 158 tests unitaires et d'intégration | ✅ `pytest tests -q` |
+| 179 tests unitaires et d'intégration | ✅ `pytest tests -q` |
 | Classification des erreurs Gemini (503, délais, quota, modèle, troncature) | ✅ 20 tests avec le vrai SDK contre un serveur HTTP local |
 | Génération de bout en bout (SDK + HTTP + parsing + SQLite) | ✅ 5 tests hors ligne : 5 cas persistés, reprise après 503 |
 | Génération Gemini réelle | ⚠️ dépend de votre clé : à exécuter chez vous (section 7) |

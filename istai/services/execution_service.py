@@ -1,7 +1,18 @@
-"""Exécution réelle des cas validés avec pytest + Selenium.
+"""Exécution réelle des suites avec pytest + Selenium.
 
-Le LLM n'est jamais appelé ici. Les nœuds pytest proviennent du catalogue
-et les résultats sont lus depuis le rapport JUnit produit par pytest.
+Le LLM n'est jamais appelé ici. Périmètre d'exécution :
+
+- **sans sélection explicite** (``test_case_ids=None``) : tous les nœuds de la
+  suite définis par le catalogue, soit exactement le contenu du dossier pytest
+  correspondant. ``run_suite(conn, "functional")`` exécute donc bien 30 tests,
+  comme ``pytest istai/selenium_tests/suites/functional`` ;
+- **avec sélection explicite** : les nœuds des cas demandés ; les cas sans
+  scénario automatisé sont enregistrés en « ignoré » avec un motif explicite.
+
+Chaque test du rapport JUnit produit une ligne de résultat, y compris ceux qui
+ne correspondent à aucun cas de test (``test_case_id`` NULL) : un échec réel
+reste un échec, avec son message et sa capture d'écran. Un nœud demandé mais
+absent du rapport (plantage pytest) est enregistré comme erreur.
 """
 from __future__ import annotations
 
@@ -23,7 +34,10 @@ from typing import Any, Iterable
 from config.settings import BASE_DIR, SUITES
 from istai.database import runs as run_repo
 from istai.database import test_cases as test_repo
-from istai.selenium_tests.catalog import node_for
+from istai.logging_config import get_logger
+from istai.selenium_tests.catalog import CATALOG, node_for
+
+logger = get_logger("services.execution")
 
 RUNS_DIR = BASE_DIR / "data" / "runs"
 RUNS_DIR.mkdir(parents=True, exist_ok=True)
@@ -156,6 +170,45 @@ def _resolve_case(
     return None, full
 
 
+def suite_nodes(suite: str) -> list[str]:
+    """Nœuds pytest d'une suite, dans l'ordre du catalogue.
+
+    Le catalogue est la définition de la suite : il contient exactement les
+    scénarios automatisés du dossier pytest correspondant. Une exécution de
+    suite porte donc sur **tous** ces nœuds, et pas seulement sur ceux reliés à
+    un cas de test déjà validé en base.
+    """
+    nodes: list[str] = []
+    for mapping in CATALOG.values():
+        node = mapping.get(suite)
+        if node and node not in nodes:
+            nodes.append(node)
+    return nodes
+
+
+def _record_cases_without_node(conn, run_id: int, suite: str, browser: str, case_ids: list[str]) -> int:
+    """Enregistre les cas sélectionnés sans scénario automatisé (jamais perdus)."""
+    for case_id in sorted(set(case_ids)):
+        run_repo.add_result(
+            conn,
+            {
+                "run_id": run_id,
+                "test_case_id": case_id,
+                "suite": suite,
+                "node_id": f"(aucun scénario automatisé)::{case_id}",
+                "status": "skipped",
+                "duration": 0.0,
+                "message": (
+                    "Cas validé sans scénario automatisé : automation_id absent ou "
+                    "inconnu du catalogue pour cette suite."
+                ),
+                "browser": browser,
+                "viewport": "",
+            },
+        )
+    return len(set(case_ids))
+
+
 def run_suite(
     conn,
     suite: str,
@@ -168,35 +221,70 @@ def run_suite(
     if suite not in SUITES:
         raise ValueError(f"Suite inconnue : {suite}")
 
-    cases = test_repo.list_test_cases(conn, suite=suite, status="validated")
+    cases = list(test_repo.list_test_cases(conn, suite=suite, status="validated"))
+
+    # Cas sélectionnés explicitement (interface « Run Tests ») ou non.
     if test_case_ids is not None:
         allowed = set(test_case_ids)
         cases = [case for case in cases if case["id"] in allowed]
 
     node_to_case: dict[str, str] = {}
+    cases_without_node: list[str] = []
     for case in cases:
         node = node_for(case.get("automation_id"), suite)
         if node:
-            node_to_case[node] = case["id"]
+            # Un cas par nœud : les doublons éventuels sont signalés, pas perdus.
+            node_to_case.setdefault(node, case["id"])
+        else:
+            cases_without_node.append(case["id"])
+
+    if test_case_ids is not None:
+        # Sélection explicite : on exécute les scénarios des cas demandés.
+        nodes = list(node_to_case)
+    else:
+        # Exécution de la suite entière : même périmètre que
+        # ``pytest istai/selenium_tests/suites/<suite>``.
+        nodes = suite_nodes(suite)
+
+    if cases_without_node and test_case_ids is not None:
+        logger.warning(
+            "Suite %s : %d cas validés sans scénario automatisé (automation_id absent "
+            "du catalogue) : %s",
+            suite,
+            len(cases_without_node),
+            ", ".join(sorted(cases_without_node)),
+        )
+
     function_to_case = {node.split("::")[1]: case_id for node, case_id in node_to_case.items()}
 
     run_id = run_repo.create_run(conn, suite, browser, triggered_by)
     conn.commit()
     started = time.perf_counter()
 
-    if not node_to_case:
+    if not nodes:
+        skipped_rows = 0
+        if test_case_ids is not None:
+            skipped_rows = _record_cases_without_node(
+                conn, run_id, suite, browser, cases_without_node
+            )
         run_repo.finish_run(
             conn,
             run_id,
-            status="empty",
-            total=0,
+            status="skipped" if skipped_rows else "empty",
+            total=skipped_rows,
             passed=0,
             failed=0,
-            skipped=0,
+            skipped=skipped_rows,
             errors=0,
             duration=0.0,
         )
         conn.commit()
+        logger.info(
+            "Exécution %s : suite=%s, aucun nœud à exécuter (%d cas sans scénario)",
+            run_id,
+            suite,
+            skipped_rows,
+        )
         return run_id
 
     xml_path = RUNS_DIR / f"run_{run_id}.xml"
@@ -218,7 +306,7 @@ def run_suite(
                 "-q",
                 "--tb=short",
                 f"--junitxml={xml_path}",
-                *node_to_case.keys(),
+                *nodes,
             ]
             with open(log_path, "w", encoding="utf-8") as log_file:
                 completed = subprocess.run(
@@ -241,12 +329,15 @@ def run_suite(
 
     results = _junit_cases(xml_path)
     counts = {"passed": 0, "failed": 0, "skipped": 0, "error": 0}
+    executed: set[str] = set()
     for result in results:
         case_id, full_node = _resolve_case(
             result["classname"], result["name"], node_to_case, function_to_case
         )
         status = result["status"]
         counts[status] = counts.get(status, 0) + 1
+        executed.add(full_node)
+        executed.add(re.sub(r"\[[^\]]*\]$", "", full_node))
         param = ""
         match = re.search(r"\[([^\]]+)\]$", result["name"])
         if match:
@@ -284,8 +375,47 @@ def run_suite(
                 },
             )
 
+    # Cas sélectionnés sans scénario automatisé : visibles, comptés, jamais perdus.
+    if test_case_ids is not None and cases_without_node:
+        counts["skipped"] += _record_cases_without_node(
+            conn, run_id, suite, browser, cases_without_node
+        )
+
+    # Nœuds demandés mais absents du rapport JUnit (interruption, plantage) :
+    # ils doivent apparaître comme erreurs, jamais disparaître du total.
+    missing_nodes = [
+        node for node in nodes if node not in executed and re.sub(r"\[[^\]]*\]$", "", node) not in executed
+    ]
+    for node in missing_nodes:
+        case_id = node_to_case.get(node)
+        run_repo.add_result(
+            conn,
+            {
+                "run_id": run_id,
+                "test_case_id": case_id,
+                "suite": suite,
+                "node_id": node,
+                "status": "error",
+                "duration": 0.0,
+                "message": "Nœud absent du rapport JUnit : exécution interrompue ou plantage pytest.",
+                "browser": browser,
+                "viewport": "",
+            },
+        )
+        run_repo.add_anomaly(
+            conn,
+            {
+                "run_id": run_id,
+                "test_case_id": case_id,
+                "severity": "critical",
+                "title": f"Test non exécuté : {node.split('::')[-1]}",
+                "description": "Aucun résultat produit par pytest pour ce nœud.",
+            },
+        )
+        counts["error"] += 1
+
     duration = time.perf_counter() - started
-    total = len(results)
+    total = sum(counts.values())
     failed = counts.get("failed", 0)
     errors = counts.get("error", 0)
     skipped = counts.get("skipped", 0)
@@ -299,6 +429,20 @@ def run_suite(
         final_status = "skipped"
     else:
         final_status = "passed"
+    logger.info(
+        "Exécution %s | suite=%s | navigateur=%s | nœuds demandés=%d | résultats=%d | "
+        "réussis=%d | échecs=%d | erreurs=%d | ignorés=%d | statut=%s",
+        run_id,
+        suite,
+        browser,
+        len(nodes),
+        total,
+        counts.get("passed", 0),
+        failed,
+        errors,
+        skipped,
+        final_status,
+    )
     run_repo.finish_run(
         conn,
         run_id,

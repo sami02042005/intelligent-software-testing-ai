@@ -9,7 +9,13 @@ import streamlit as st
 from config.settings import SUITES
 from istai.database import runs as run_repo
 from istai.database import test_cases as test_repo
-from istai.services.execution_service import RUNS_DIR, detect_browsers, run_suite, run_summary
+from istai.services.execution_service import (
+    RUNS_DIR,
+    detect_browsers,
+    run_suite,
+    run_summary,
+    suite_nodes,
+)
 from istai.ui import db_session, metric_card, setup_page, status_badge
 
 setup_page("Exécution des tests", "Run Tests : rejeu des cas validés, sans appel à Gemini", "▶️")
@@ -45,6 +51,17 @@ with db_session() as conn:
     validated_cases = test_repo.list_test_cases(conn, suite=suite, status="validated")
 
 case_ids = [case["id"] for case in validated_cases]
+scenario_count = len(suite_nodes(suite))
+
+full_suite = st.checkbox(
+    f"Exécuter toute la suite ({scenario_count} scénarios du catalogue)",
+    value=True,
+    help=(
+        "Décochez pour ne rejouer que les cas validés sélectionnés ci-dessous. "
+        "L'exécution complète correspond exactement à "
+        "« pytest istai/selenium_tests/suites/<suite> »."
+    ),
+)
 selected_cases = st.multiselect(
     "Cas validés à exécuter",
     options=case_ids,
@@ -52,20 +69,24 @@ selected_cases = st.multiselect(
     format_func=lambda case_id: next(
         f"{case_id} — {case['objective']}" for case in validated_cases if case["id"] == case_id
     ),
+    disabled=full_suite,
 )
+if not full_suite and not selected_cases:
+    st.info("Sélectionnez au moins un cas validé, ou réactivez l'exécution de toute la suite.")
 if not case_ids:
     st.warning(
         "Aucun cas validé dans cette suite. Validez des cas dans la page « Validation des tests »."
     )
 
-if st.button("▶️ Run Tests", type="primary", disabled=not selected_cases):
+run_disabled = not full_suite and not selected_cases
+if st.button("▶️ Run Tests", type="primary", disabled=run_disabled):
     with st.spinner(f"Exécution de la suite {SUITES[suite]}… Cette opération peut prendre quelques minutes."):
         with db_session() as conn:
             run_id = run_suite(
                 conn,
                 suite,
                 browser=browser,
-                test_case_ids=selected_cases,
+                test_case_ids=None if full_suite else selected_cases,
                 triggered_by="ui",
             )
     st.session_state["last_run_id"] = run_id
