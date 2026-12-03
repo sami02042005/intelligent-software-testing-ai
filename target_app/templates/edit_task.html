@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% block title %}Modifier la tâche — To-Do List{% endblock %}
+{% block content %}
+<section class="card narrow" data-testid="edit-task-page">
+  <h1>Modifier la tâche</h1>
+  <form method="post" data-testid="edit-task-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="title">Titre *</label>
+      <input id="title" name="title" type="text" value="{{ form.title }}" maxlength="120"
+             data-testid="edit-title-input">
+    </div>
+    <div class="field">
+      <label for="priority">Priorité</label>
+      <select id="priority" name="priority" data-testid="edit-priority-input">
+        <option value="low" {% if form.priority == 'low' %}selected{% endif %}>Basse</option>
+        <option value="medium" {% if form.priority == 'medium' %}selected{% endif %}>Moyenne</option>
+        <option value="high" {% if form.priority == 'high' %}selected{% endif %}>Haute</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="due_date">Échéance</label>
+      <input id="due_date" name="due_date" type="date" value="{{ form.due_date }}"
+             data-testid="edit-due-date-input">
+    </div>
+    <div class="field">
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="3" maxlength="520"
+                data-testid="edit-description-input">{{ form.description }}</textarea>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn btn-primary" data-testid="edit-save">Enregistrer</button>
+      <a class="btn btn-light" href="{{ url_for('tasks') }}" data-testid="edit-cancel">Annuler</a>
+    </div>
+  </form>
+</section>
+{% endblock %}

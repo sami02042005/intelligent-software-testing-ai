@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}Mes tâches — To-Do List{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Mes tâches</h1>
+  <div class="counters" data-testid="task-counters">
+    <span class="counter" data-testid="task-count-total">Total : <strong>{{ counts.total }}</strong></span>
+    <span class="counter" data-testid="task-count-active">À faire : <strong>{{ counts.active }}</strong></span>
+    <span class="counter" data-testid="task-count-done">Terminées : <strong>{{ counts.done }}</strong></span>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Ajouter une tâche</h2>
+  <form method="post" action="{{ url_for('add_task') }}" class="task-form" data-testid="add-task-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field field-grow">
+      <label for="title">Titre *</label>
+      <input id="title" name="title" type="text" maxlength="120" data-testid="task-title-input">
+    </div>
+    <div class="field">
+      <label for="priority">Priorité</label>
+      <select id="priority" name="priority" data-testid="task-priority-input">
+        <option value="low">Basse</option>
+        <option value="medium" selected>Moyenne</option>
+        <option value="high">Haute</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="due_date">Échéance</label>
+      <input id="due_date" name="due_date" type="date" data-testid="task-due-date-input">
+    </div>
+    <div class="field field-full">
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="2" maxlength="520"
+                data-testid="task-description-input"></textarea>
+    </div>
+    <div class="field field-full">
+      <button type="submit" class="btn btn-primary" data-testid="add-task-submit">Ajouter la tâche</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Recherche et filtres</h2>
+  <form method="get" action="{{ url_for('tasks') }}" class="search-form" data-testid="search-form">
+    <div class="field field-grow">
+      <label for="q">Rechercher</label>
+      <input id="q" name="q" type="search" value="{{ search }}" placeholder="Titre ou description"
+             data-testid="search-input">
+    </div>
+    <div class="field">
+      <label for="status">État</label>
+      <select id="status" name="status" data-testid="status-filter">
+        <option value="all" {% if status == 'all' %}selected{% endif %}>Toutes</option>
+        <option value="active" {% if status == 'active' %}selected{% endif %}>À faire</option>
+        <option value="completed" {% if status == 'completed' %}selected{% endif %}>Terminées</option>
+      </select>
+    </div>
+    <div class="field field-actions">
+      <button type="submit" class="btn btn-secondary" data-testid="search-submit">Rechercher</button>
+      <a class="btn btn-light" href="{{ url_for('tasks') }}" data-testid="search-reset">Réinitialiser</a>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Liste des tâches</h2>
+  {% if tasks %}
+  <ul class="task-list" data-testid="task-list">
+    {% for task in tasks %}
+    <li class="task-item {% if task['completed'] %}is-done{% endif %}" data-testid="task-row"
+        data-task-id="{{ task['id'] }}">
+      <div class="task-main">
+        <span class="task-title" data-testid="task-title">{{ task['title'] }}</span>
+        {% if task['description'] %}
+          <span class="task-description" data-testid="task-description">{{ task['description'] }}</span>
+        {% endif %}
+        <span class="task-meta">
+          <span class="badge badge-{{ task['priority'] }}" data-testid="task-priority">
+            {% if task['priority'] == 'high' %}Haute{% elif task['priority'] == 'low' %}Basse{% else %}Moyenne{% endif %}
+          </span>
+          <span class="badge badge-status" data-testid="task-status">
+            {% if task['completed'] %}Terminée{% else %}À faire{% endif %}
+          </span>
+          {% if task['due_date'] %}<span class="due" data-testid="task-due">Échéance : {{ task['due_date'] }}</span>{% endif %}
+        </span>
+      </div>
+      <div class="task-actions">
+        <form method="post" action="{{ url_for('toggle_task', task_id=task['id']) }}" class="inline">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn btn-small btn-secondary" data-testid="task-toggle">
+            {% if task['completed'] %}Rouvrir{% else %}Terminer{% endif %}
+          </button>
+        </form>
+        <a class="btn btn-small btn-light" href="{{ url_for('edit_task', task_id=task['id']) }}"
+           data-testid="task-edit">Modifier</a>
+        <form method="post" action="{{ url_for('delete_task', task_id=task['id']) }}" class="inline"
+              onsubmit="return confirm('Supprimer cette tâche ?');">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="btn btn-small btn-danger" data-testid="task-delete">Supprimer</button>
+        </form>
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty" data-testid="empty-state">
+    {% if search or status != 'all' %}Aucune tâche ne correspond à votre recherche.{% else %}Aucune tâche pour le moment. Ajoutez votre première tâche !{% endif %}
+  </p>
+  {% endif %}
+</section>
+{% endblock %}

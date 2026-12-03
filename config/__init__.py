@@ -1,0 +1,1 @@
+"""Configuration centrale du projet."""

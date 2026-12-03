@@ -1,0 +1,16 @@
+[theme]
+base = "light"
+primaryColor = "#4f46e5"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f6f8fc"
+textColor = "#111827"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true
+# API locale permettant de vérifier automatiquement le rendu des pages
+# (utilisée par scripts/smoke_test_ui.py). Aucune donnée ne quitte la machine.
+enableAgentApi = true
