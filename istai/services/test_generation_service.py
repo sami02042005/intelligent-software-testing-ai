@@ -1,13 +1,26 @@
 """Orchestration de la génération IA des cas de test.
 
-"Generate Tests" appelle le LLM puis persiste les cas.
-"Run Tests" n'utilise jamais ce module : il exécute les cas déjà validés.
+« Generate Tests » appelle le LLM puis persiste les cas.
+« Run Tests » n'utilise jamais ce module : il exécute les cas déjà validés.
+
+Choix de conception (correction du bug « Impossible de joindre le service
+Gemini ») :
+
+1. **un appel Gemini par User Story** au lieu d'un appel unique pour 30 cas :
+   prompt plus court, sortie plus courte, donc beaucoup moins de réponses
+   tronquées, de délais dépassés et de HTTP 503 ;
+2. **validation avant écriture** : aucun cas invalide n'atteint SQLite ;
+3. **écriture transactionnelle** : tout ou rien, jamais de génération
+   partiellement enregistrée ;
+4. **séparation stricte des erreurs** : une erreur SQLite devient une
+   ``PersistenceError``, une erreur Gemini reste une ``LLMError`` ;
+5. la ligne d'audit de la génération survit à un échec pour le diagnostic.
 """
 from __future__ import annotations
 
 import sqlite3
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from config.settings import GEMINI_MODEL
 from istai.database import test_cases as test_repo
@@ -15,10 +28,36 @@ from istai.database import user_stories as story_repo
 from istai.llm.errors import LLMError
 from istai.llm.gemini_client import GeminiClient
 from istai.llm.parser import parse_test_cases
-from istai.llm.prompts import build_prompt
+from istai.llm.prompts import build_story_prompt
+from istai.logging_config import get_logger
 from istai.selenium_tests.catalog import CATALOG
+from istai.services.errors import GenerationIncompleteError, PersistenceError
 from istai.services.requirements import compute_requirements_hash
 from istai.services.user_story_service import get_story
+
+logger = get_logger("services.generation")
+
+ProgressCallback = Callable[[int, int, str], None]
+
+MIN_CASES_PER_STORY = 1
+MAX_CASES_PER_STORY = 10
+
+
+def _finish_generation(
+    conn: sqlite3.Connection,
+    generation_id: str,
+    status: str,
+    test_count: int,
+    error: str | None = None,
+) -> None:
+    """Met à jour la ligne d'audit sans masquer l'erreur d'origine."""
+    try:
+        test_repo.update_generation(
+            conn, generation_id, status=status, test_count=test_count, error=error
+        )
+        conn.commit()
+    except sqlite3.Error:  # pragma: no cover - défense en profondeur
+        logger.exception("Impossible de mettre à jour la génération %s", generation_id)
 
 
 def generate_for_stories(
@@ -27,88 +66,153 @@ def generate_for_stories(
     *,
     tests_per_story: int = 5,
     client: GeminiClient | None = None,
+    progress: ProgressCallback | None = None,
 ) -> dict[str, Any]:
-    """Génère et enregistre les cas de test pour les User Stories demandées."""
+    """Génère et enregistre les cas de test pour les User Stories demandées.
+
+    Retourne un dictionnaire : ``generation_id``, ``created``, ``warnings``,
+    ``model``, ``calls`` et ``per_story``.
+    """
     if not story_ids:
-        raise LLMError("Sélectionnez au moins une User Story.")
+        raise LLMError("Sélectionnez au moins une User Story à analyser.")
+    if not MIN_CASES_PER_STORY <= tests_per_story <= MAX_CASES_PER_STORY:
+        raise LLMError(
+            f"Le nombre de cas par User Story doit être compris entre "
+            f"{MIN_CASES_PER_STORY} et {MAX_CASES_PER_STORY}."
+        )
+
     client = client or GeminiClient()
     generation_id = f"GEN-{uuid.uuid4().hex[:12]}"
     model = client.model or GEMINI_MODEL
 
-    stories = []
+    stories: list[dict[str, Any]] = []
     for story_id in story_ids:
         details = get_story(conn, story_id)
         if details is None:
             raise LLMError(f"User Story introuvable : {story_id}")
         stories.append(details)
 
-    prompt = build_prompt(stories, tests_per_story=tests_per_story)
+    # 1. Ligne d'audit créée dans sa propre transaction : elle subsistera même si
+    #    la génération échoue ensuite (traçabilité du diagnostic).
     try:
-        raw = client.generate_json(prompt)
-        generated = parse_test_cases(raw, set(story_ids))
-    except LLMError as exc:
-        test_repo.create_generation(
-            conn, generation_id, story_ids, model, "error", 0, error=str(exc)
-        )
+        test_repo.create_generation(conn, generation_id, story_ids, model, "running", 0)
         conn.commit()
-        raise
-    except Exception as exc:
-        test_repo.create_generation(
-            conn, generation_id, story_ids, model, "error", 0, error=str(exc)
-        )
-        conn.commit()
-        raise LLMError(f"Échec inattendu de la génération : {exc}") from exc
+    except sqlite3.Error as exc:
+        raise PersistenceError(details=f"{type(exc).__name__}: {exc}") from exc
 
-    # Trace de génération créée avant les cas de test (contrainte de clé étrangère).
-    test_repo.create_generation(conn, generation_id, story_ids, model, "running", 0)
-
-    # La génération a réussi : on remplace les anciens cas des US concernées.
-    for story_id in story_ids:
-        test_repo.mark_obsolete_for_story(conn, story_id)
-
-    created = 0
+    # 2. Appels Gemini : un par User Story.
+    collected: dict[str, list[dict[str, Any]]] = {}
     warnings: list[str] = []
-    for story_id in story_ids:
-        story = story_repo.get_user_story(conn, story_id)
-        criteria = [dict(row) for row in story_repo.list_criteria(conn, story_id)]
-        rules = [dict(row) for row in story_repo.list_rules(conn, story_id)]
-        requirements_hash = compute_requirements_hash(story, criteria, rules)
-        story_cases = [case for case in generated if case["user_story_id"] == story_id]
-        next_number = test_repo.next_test_number(conn, story_id)
-        for offset, case in enumerate(story_cases):
-            automation_id = case.get("automation_id")
-            if automation_id and automation_id not in CATALOG:
-                warnings.append(
-                    f"{case['objective']} : automation_id inconnu « {automation_id} » ignoré."
-                )
-                automation_id = None
-            suites = ["functional"]
-            if automation_id:
-                suites = sorted(CATALOG[automation_id].keys())
-            case_id = f"TC-{story_id.replace('-', '')}-{next_number + offset:03d}"
-            test_repo.create_test_case(
-                conn,
-                {
-                    **case,
-                    "id": case_id,
-                    "automation_id": automation_id,
-                    "suites": suites,
-                    "status": "generated",
-                    "source": "gemini",
-                    "generation_id": generation_id,
-                    "requirements_hash": requirements_hash,
-                },
+    calls = 0
+    try:
+        for index, details in enumerate(stories, start=1):
+            story_id = str(details["id"])
+            if progress is not None:
+                progress(index, len(stories), story_id)
+            prompt = build_story_prompt(details, tests_per_story=tests_per_story)
+            calls += 1
+            raw = client.generate_json(prompt)
+            story_warnings: list[str] = []
+            cases = parse_test_cases(
+                raw,
+                {story_id},
+                on_invalid="skip",
+                warnings=story_warnings,
             )
-            created += 1
-        story_repo.set_requirements_state(
-            conn, story_id, requirements_hash, needs_regeneration=False
+            warnings.extend(f"{story_id} : {warning}" for warning in story_warnings)
+            if len(cases) > tests_per_story:
+                warnings.append(
+                    f"{story_id} : {len(cases) - tests_per_story} cas en trop ignorés "
+                    f"(limite fixée à {tests_per_story})."
+                )
+                cases = cases[:tests_per_story]
+            if not cases:
+                raise GenerationIncompleteError(
+                    f"La génération n'a produit aucun cas exploitable pour {story_id}."
+                )
+            collected[story_id] = cases
+    except (LLMError, GenerationIncompleteError) as exc:
+        logger.warning(
+            "Génération %s interrompue (%s) : %s", generation_id, type(exc).__name__, exc
         )
+        _finish_generation(conn, generation_id, "error", 0, error=str(exc))
+        raise
+    except Exception as exc:  # erreur applicative inattendue, jamais « réseau »
+        logger.exception("Erreur inattendue pendant la génération %s", generation_id)
+        _finish_generation(
+            conn, generation_id, "error", 0, error=f"{type(exc).__name__}: {exc}"
+        )
+        raise LLMError(
+            "Erreur inattendue pendant la génération des cas de test.",
+            hint=(
+                "Consultez data/logs/platform.log : la cause exacte y est enregistrée. "
+                "La connexion Internet n'est pas nécessairement en cause."
+            ),
+            details=f"{type(exc).__name__}: {exc}",
+        ) from exc
 
-    test_repo.update_generation(conn, generation_id, status="success", test_count=created)
-    conn.commit()
+    # 3. Persistance transactionnelle : tout ou rien.
+    created = 0
+    per_story: dict[str, int] = {}
+    try:
+        with conn:  # transaction : commit si tout réussit, rollback sinon
+            for details in stories:
+                story_id = str(details["id"])
+                story = story_repo.get_user_story(conn, story_id)
+                criteria = [dict(row) for row in story_repo.list_criteria(conn, story_id)]
+                rules = [dict(row) for row in story_repo.list_rules(conn, story_id)]
+                requirements_hash = compute_requirements_hash(story, criteria, rules)
+
+                test_repo.mark_obsolete_for_story(conn, story_id)
+                next_number = test_repo.next_test_number(conn, story_id)
+
+                for offset, case in enumerate(collected[story_id]):
+                    automation_id = case.get("automation_id")
+                    if automation_id and automation_id not in CATALOG:
+                        warnings.append(
+                            f"{story_id} : automation_id inconnu « {automation_id} » ignoré."
+                        )
+                        automation_id = None
+                    suites = sorted(CATALOG[automation_id].keys()) if automation_id else ["functional"]
+                    test_repo.create_test_case(
+                        conn,
+                        {
+                            **case,
+                            "id": f"TC-{story_id.replace('-', '')}-{next_number + offset:03d}",
+                            "automation_id": automation_id,
+                            "suites": suites,
+                            "status": "generated",
+                            "source": "gemini",
+                            "generation_id": generation_id,
+                            "requirements_hash": requirements_hash,
+                        },
+                    )
+                    created += 1
+                per_story[story_id] = len(collected[story_id])
+                story_repo.set_requirements_state(
+                    conn, story_id, requirements_hash, needs_regeneration=False
+                )
+    except sqlite3.Error as exc:
+        conn.rollback()
+        logger.exception("Échec de persistance de la génération %s", generation_id)
+        _finish_generation(
+            conn, generation_id, "error", 0, error=f"persistance: {type(exc).__name__}: {exc}"
+        )
+        raise PersistenceError(details=f"{type(exc).__name__}: {exc}") from exc
+
+    _finish_generation(conn, generation_id, "success", created)
+    logger.info(
+        "Génération %s terminée : %d cas créés sur %d User Stories (%d appels Gemini)",
+        generation_id,
+        created,
+        len(stories),
+        calls,
+    )
     return {
         "generation_id": generation_id,
         "created": created,
         "warnings": warnings,
         "model": model,
+        "calls": calls,
+        "per_story": per_story,
     }

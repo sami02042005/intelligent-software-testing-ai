@@ -32,6 +32,28 @@ TARGET_BASE_URL = os.getenv("TARGET_BASE_URL", f"http://127.0.0.1:{TARGET_APP_PO
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
 
+
+def _int_from_env(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _float_from_env(name: str, default: float, minimum: float = 1.0) -> float:
+    try:
+        return max(minimum, float(os.getenv(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+#: Délai maximal d'un appel Gemini (secondes). Le SDK n'applique aucun délai par défaut.
+GEMINI_TIMEOUT_SECONDS = _float_from_env("GEMINI_TIMEOUT_SECONDS", 180.0, 10.0)
+#: Nombre total de tentatives (1 = aucune reprise) pour les erreurs transitoires.
+GEMINI_MAX_ATTEMPTS = _int_from_env("GEMINI_MAX_ATTEMPTS", 3, 1)
+#: Budget de tokens de sortie (0 = laisser la valeur du modèle).
+GEMINI_MAX_OUTPUT_TOKENS = _int_from_env("GEMINI_MAX_OUTPUT_TOKENS", 0, 0)
+
 SELENIUM_BROWSER = os.getenv("SELENIUM_BROWSER", "chrome").strip().lower()
 SELENIUM_HEADLESS = os.getenv("SELENIUM_HEADLESS", "true").strip().lower() in {"1", "true", "yes", "on"}
 

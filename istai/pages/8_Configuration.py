@@ -6,7 +6,10 @@ import os
 import streamlit as st
 
 from config.settings import (
+    GEMINI_MAX_ATTEMPTS,
+    GEMINI_MAX_OUTPUT_TOKENS,
     GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
     PLATFORM_DB_PATH,
     SELENIUM_BROWSER,
     SELENIUM_HEADLESS,
@@ -17,7 +20,7 @@ from istai.database.seed import seed_demo_data
 from istai.llm.errors import LLMError
 from istai.llm.gemini_client import GeminiClient
 from istai.services.execution_service import detect_browsers
-from istai.ui import db_session, setup_page
+from istai.ui import db_session, setup_page, show_llm_error
 
 setup_page("Configuration", "Gemini, bases de données, navigateurs et données de démonstration", "⚙️")
 
@@ -30,6 +33,17 @@ with col1:
 with col2:
     st.markdown(f"**SDK :** `google-genai`")
     st.markdown("**Emplacement :** variable `GEMINI_API_KEY` du fichier `.env`")
+    st.markdown(
+        f"**Délai / tentatives :** {GEMINI_TIMEOUT_SECONDS:.0f} s / {GEMINI_MAX_ATTEMPTS}"
+    )
+    st.caption(
+        "Un appel Gemini par User Story."
+        + (
+            f" Budget de sortie : {GEMINI_MAX_OUTPUT_TOKENS} tokens."
+            if GEMINI_MAX_OUTPUT_TOKENS
+            else ""
+        )
+    )
 
 if not client.configured:
     st.warning(
@@ -51,7 +65,7 @@ else:
             st.success("Connexion Gemini réussie.")
             st.code(response, language="json")
         except LLMError as exc:
-            st.error(str(exc))
+            show_llm_error(exc)
 
 st.divider()
 st.subheader("Environnement")
@@ -64,6 +78,7 @@ with col_b:
     st.markdown(f"**Navigateur par défaut :** `{SELENIUM_BROWSER}`")
     st.markdown(f"**Mode headless :** `{SELENIUM_HEADLESS}`")
     st.markdown(f"**Seuil performance :** `{os.getenv('PERF_THRESHOLD_SECONDS', '5')} s`")
+    st.markdown("**Journal technique :** `data/logs/platform.log`")
 
 st.markdown("**Navigateurs détectés sur le PATH :**")
 for browser, path in detect_browsers().items():

@@ -157,8 +157,9 @@ intelligent-software-testing-ai/
 │   │   ├── test_cases.py         # Dépôt des cas de test
 │   │   ├── runs.py               # Exécutions, résultats, anomalies
 │   │   └── seed.py               # 6 User Stories + 30 cas de démonstration
+│   ├── logging_config.py         # Journal rotatif data/logs/platform.log
 │   ├── llm/
-│   │   ├── gemini_client.py      # Client Gemini + mapping des erreurs
+│   │   ├── gemini_client.py      # Client Gemini : délai, reprises, erreurs typées
 │   │   ├── prompts.py            # Prompt Engineering
 │   │   ├── parser.py             # Analyse/validation du JSON du LLM
 │   │   └── errors.py             # Erreurs typées
@@ -184,7 +185,7 @@ intelligent-software-testing-ai/
 │   ├── export_test_cases.py      # Export JSON/CSV en ligne de commande
 │   ├── run_suite.py              # Exécute une suite depuis la ligne de commande
 │   └── smoke_test_ui.py          # Vérifie le rendu des 9 pages sans navigateur
-├── tests/                        # 69 tests unitaires et d'intégration
+├── tests/                        # 105 tests unitaires et d'intégration
 └── docs/
     ├── RAPPORT.md                # Rapport de conception et de réalisation
     ├── GUIDE_SOUTENANCE.md       # Déroulé de la démonstration en 10 minutes
@@ -279,8 +280,25 @@ Règles de sécurité appliquées par le projet :
 *Génération* et *Configuration*, et tout le reste (consultation, validation, exécution,
 rapports, exports) fonctionne normalement.
 
-Erreurs gérées avec un message clair : clé absente, clé invalide, quota dépassé, erreur de
-connexion, réponse IA invalide.
+Erreurs gérées avec un message clair et **distinct** : clé absente, clé invalide (401),
+accès au modèle refusé (403), modèle ou paramètres invalides (400/404), quota dépassé (429),
+service indisponible (500/502/503), délai dépassé (408/504), réponse tronquée
+(`MAX_TOKENS`), réponse bloquée (filtre de sécurité), réponse non JSON, et erreur de
+persistance SQLite. Une surcharge de Google n'est **jamais** présentée comme une panne de
+connexion Internet.
+
+Réglages utiles du fichier `.env` :
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `GEMINI_TIMEOUT_SECONDS` | `180` | Délai maximal d'un appel (le SDK n'en applique aucun par défaut) |
+| `GEMINI_MAX_ATTEMPTS` | `3` | Tentatives totales pour les erreurs transitoires (503, 429, délais) |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `0` | Budget de sortie (0 = valeur du modèle) |
+
+La génération envoie **un appel par User Story** (≈ 5,5 ko de prompt, 5 cas), et non un
+appel unique de 30 cas : prompts plus courts, réponses plus courtes, beaucoup moins de
+surcharges, de délais dépassés et de réponses tronquées. L'écriture en base est
+**transactionnelle** : en cas d'échec, aucun cas partiel n'est enregistré.
 
 ---
 
@@ -414,8 +432,18 @@ Champs obligatoires présents dans les exports :
 | Tous les tests sont `skipped` | Chrome/Firefox absents | Installer les navigateurs (section 8) |
 | `Unable to obtain driver for chrome` | Selenium Manager sans Internet | Vérifier la connexion, ou installer `pip install --upgrade selenium` |
 | « Clé API absente » | `.env` non créé ou non renseigné | `Copy-Item .env.example .env`, renseigner `GEMINI_API_KEY`, redémarrer Streamlit |
-| « Quota dépassé » | Limite Gemini atteinte | Attendre le renouvellement du quota ou changer de modèle dans `.env` |
+| « Quota dépassé » (`QuotaExceededError`) | Limite Gemini atteinte (HTTP 429) | Attendre le renouvellement du quota ou changer de modèle dans `.env` |
+| « Service temporairement indisponible » (`LLMUnavailableError`) | Surcharge ou maintenance Google (HTTP 500/502/503) | Ce **n'est pas** un problème de connexion : réessayer quelques instants |
+| « Gemini n'a pas répondu dans le délai imparti » (`LLMTimeoutError`) | HTTP 408/504 ou délai client | Réessayer ; augmenter `GEMINI_TIMEOUT_SECONDS` dans `.env` |
+| « Réponse incomplète (limite de tokens) » (`LLMResponseTruncatedError`) | `finish_reason=MAX_TOKENS` | Réduire le nombre de cas par User Story ou augmenter `GEMINI_MAX_OUTPUT_TOKENS` |
+| « Accès au modèle refusé » (`LLMAccessError`) | HTTP 403 : modèle indisponible pour cette clé/région | Choisir un autre `GEMINI_MODEL` |
+| « Enregistrement des cas de test a échoué » (`PersistenceError`) | Base SQLite verrouillée ou illisible | Fermer l'autre instance, vérifier `data/platform.db` |
 | « Réponse IA invalide » | Le modèle n'a pas respecté le JSON | Relancer la génération ; le prompt impose un schéma strict |
+
+> Toute erreur affiche désormais un **type** (`LLMError`, `PersistenceError`, …), une
+> **action conseillée** et des **détails techniques** repliés. La cause exacte
+> (exception d'origine, code HTTP, statut, durée) est écrite dans
+> `data/logs/platform.log` : consultez ce fichier avant toute conclusion.
 | Port 5000 occupé | Autre service Windows | Modifier `TARGET_APP_PORT` dans `.env` |
 | `sqlite3.OperationalError: database is locked` | Deux instances écrivant simultanément | Fermer l'autre instance ; la plateforme utilise des bases isolées pendant les tests |
 
@@ -436,7 +464,9 @@ Toutes les vérifications ci-dessous ont été exécutées sur le code livré :
 | Moteur d'exécution (cible isolée + pytest + JUnit + persistance) | ✅ exécuté : résultats et statuts écrits en base |
 | 4 suites réellement implémentées | ✅ 62 tests collectés par pytest |
 | Les 9 pages Streamlit s'affichent sans erreur | ✅ `python scripts\smoke_test_ui.py` |
-| 69 tests unitaires et d'intégration | ✅ `pytest tests -q` |
+| 105 tests unitaires et d'intégration | ✅ `pytest tests -q` |
+| Classification des erreurs Gemini (503, délais, quota, modèle, troncature) | ✅ 20 tests avec le vrai SDK contre un serveur HTTP local |
+| Génération de bout en bout (SDK + HTTP + parsing + SQLite) | ✅ 5 tests hors ligne : 5 cas persistés, reprise après 503 |
 | Génération Gemini réelle | ⚠️ dépend de votre clé : à exécuter chez vous (section 7) |
 | Exécution Selenium réelle | ⚠️ nécessite Chrome/Firefox installés : à exécuter chez vous (section 8) |
 

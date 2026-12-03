@@ -84,8 +84,25 @@ def metric_card(label: str, value, help_text: str = "") -> None:
 
 
 def show_llm_error(exc: Exception) -> None:
-    st.error(str(exc))
-    st.info(
-        "La génération IA est indisponible, mais les cas de test déjà présents restent "
-        "consultables, validables et exécutables."
+    """Affiche une erreur métier typée : message, action conseillée, détails.
+
+    Fonctionne pour ``LLMError`` comme pour ``ServiceError`` : le message
+    affiché est toujours celui de l'erreur, jamais une reformulation qui
+    changerait la nature du problème (par exemple un 503 présenté comme une
+    panne de connexion Internet).
+    """
+    message = getattr(exc, "message", None) or str(exc)
+    hint = getattr(exc, "hint", "") or ""
+    details = getattr(exc, "details", None)
+    kind = type(exc).__name__
+
+    st.error(f"**{message}**\n\n_type d'erreur : `{kind}`_")
+    if hint:
+        st.info(hint)
+    if details:
+        with st.expander("Détails techniques (journalisés dans data/logs/platform.log)"):
+            st.code(str(details), language="text")
+    st.caption(
+        "Les cas de test déjà enregistrés restent consultables, validables, "
+        "exécutables et exportables."
     )
