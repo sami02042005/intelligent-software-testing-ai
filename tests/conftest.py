@@ -30,3 +30,15 @@ def empty_platform_db(tmp_path: Path) -> sqlite3.Connection:
     conn = connect(db_path)
     yield conn
     conn.close()
+
+
+@pytest.fixture()
+def fake_gemini():
+    """Faux endpoint Gemini local, piloté par le VRAI SDK google-genai."""
+    from tests.gemini_fake_server import FakeGeminiServer
+
+    server = FakeGeminiServer().start()
+    try:
+        yield server
+    finally:
+        server.stop()

@@ -1,28 +1,96 @@
 """Client Gemini basé sur le SDK officiel Google Gen AI.
 
-La clé est lue uniquement côté serveur depuis GEMINI_API_KEY.
+Points clés :
+
+- la clé est lue uniquement côté serveur (``GEMINI_API_KEY``) ;
+- un délai d'attente et des tentatives de reprise explicites sont configurés
+  (le SDK n'en applique aucun par défaut : ``retry_options=None`` ⇒ 1 tentative) ;
+- les erreurs sont classées sur les **attributs structurés** de l'API
+  (``APIError.code`` / ``APIError.status``) et non sur une recherche de mots
+  dans le message, afin qu'une surcharge (HTTP 503) ou un délai dépassé ne
+  soient jamais présentés comme une panne de connexion Internet ;
+- une réponse tronquée (``finish_reason=MAX_TOKENS``) ou bloquée est détectée
+  avant toute tentative de lecture du JSON ;
+- l'exception d'origine est conservée (``raise ... from exc``) et journalisée.
 """
 from __future__ import annotations
 
+import json
+import time
 from typing import Any
 
-from config.settings import GEMINI_API_KEY, GEMINI_MODEL
+from config.settings import (
+    GEMINI_API_KEY,
+    GEMINI_MAX_ATTEMPTS,
+    GEMINI_MAX_OUTPUT_TOKENS,
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
+)
 from istai.llm.errors import (
     InvalidAPIKeyError,
     InvalidResponseError,
+    LLMAccessError,
+    LLMBlockedError,
     LLMConnectionError,
     LLMError,
+    LLMModelError,
+    LLMResponseTruncatedError,
+    LLMTimeoutError,
+    LLMUnavailableError,
     MissingAPIKeyError,
     QuotaExceededError,
+)
+from istai.logging_config import get_logger
+
+logger = get_logger("llm.gemini")
+
+#: Raisons d'arrêt qui signalent un contenu filtré.
+BLOCKED_FINISH_REASONS = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
+
+#: Jetons textuels utilisés seulement lorsque l'API ne fournit aucun code HTTP.
+_TEXT_FALLBACKS: tuple[tuple[tuple[str, ...], type[LLMError]], ...] = (
+    (("resource_exhausted", "resource exhausted", "quota", "rate limit", "too many requests"),
+     QuotaExceededError),
+    (("unauthenticated", "api key not valid", "api_key_invalid", "invalid api key"),
+     InvalidAPIKeyError),
+    (("permission_denied", "permission denied"), LLMAccessError),
+    (("deadline_exceeded", "deadline expired", "timed out", "timeout"), LLMTimeoutError),
+    (("unavailable", "overloaded", "service unavailable"), LLMUnavailableError),
+    (("not found", "invalid argument", "unsupported", "is not found"), LLMModelError),
+    (("connection refused", "connection reset", "name or service not known",
+      "getaddrinfo", "network is unreachable", "no route to host", "proxy"), LLMConnectionError),
 )
 
 
 class GeminiClient:
-    def __init__(self, api_key: str | None = None, model: str | None = None):
+    """Client de génération JSON pour Gemini (Gemini API, SDK ``google-genai``)."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        *,
+        timeout_seconds: float | None = None,
+        max_attempts: int | None = None,
+        max_output_tokens: int | None = None,
+        base_url: str | None = None,
+    ) -> None:
         self.api_key = (api_key if api_key is not None else GEMINI_API_KEY).strip()
         self.model = (model or GEMINI_MODEL).strip()
+        self.timeout_seconds = float(
+            GEMINI_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        )
+        self.max_attempts = int(GEMINI_MAX_ATTEMPTS if max_attempts is None else max_attempts)
+        self.max_output_tokens = (
+            GEMINI_MAX_OUTPUT_TOKENS if max_output_tokens is None else max_output_tokens
+        )
+        #: Surcharge utile pour les tests hors ligne ou un proxy d'entreprise.
+        self.base_url = base_url
         self._client: Any | None = None
 
+    # ------------------------------------------------------------------
+    # Configuration
+    # ------------------------------------------------------------------
     @property
     def configured(self) -> bool:
         return bool(self.api_key)
@@ -32,64 +100,270 @@ class GeminiClient:
             return ""
         return f"••••••••{self.api_key[-4:]}" if len(self.api_key) >= 4 else "••••"
 
+    def _http_options(self):
+        """Délai et reprises explicites (millisecondes pour ``timeout``)."""
+        from google.genai import types
+
+        options: dict[str, Any] = {"timeout": int(self.timeout_seconds * 1000)}
+        if self.max_attempts and self.max_attempts > 1:
+            options["retry_options"] = types.HttpRetryOptions(
+                attempts=self.max_attempts,
+                initial_delay=2.0,
+                max_delay=20.0,
+                http_status_codes=[408, 429, 500, 502, 503, 504],
+            )
+        if self.base_url:
+            options["base_url"] = self.base_url
+        return types.HttpOptions(**options)
+
     def _get_client(self):
         if not self.configured:
-            raise MissingAPIKeyError(
-                "Aucune clé Gemini n'est configurée. Ajoutez GEMINI_API_KEY dans le fichier .env "
-                "puis redémarrez la plateforme."
-            )
+            raise MissingAPIKeyError()
         if self._client is None:
             try:
                 from google import genai
             except ImportError as exc:
                 raise LLMError(
-                    "Le SDK google-genai n'est pas installé. Exécutez : pip install -r requirements.txt"
+                    "Le SDK google-genai n'est pas installé.",
+                    hint="Exécutez : pip install -r requirements.txt",
+                    details=f"{type(exc).__name__}: {exc}",
                 ) from exc
-            self._client = genai.Client(api_key=self.api_key)
+            try:
+                self._client = genai.Client(
+                    api_key=self.api_key, http_options=self._http_options()
+                )
+            except Exception as exc:  # configuration SDK invalide
+                raise LLMError(
+                    "Impossible d'initialiser le client Gemini.",
+                    hint="Vérifiez GEMINI_MODEL et les variables GEMINI_* du fichier .env.",
+                    details=f"{type(exc).__name__}: {exc}",
+                ) from exc
         return self._client
 
+    # ------------------------------------------------------------------
+    # Génération
+    # ------------------------------------------------------------------
     def generate_json(self, prompt: str) -> str:
-        """Envoie le prompt et retourne le texte brut de la réponse."""
+        """Envoie ``prompt`` et retourne le texte brut de la réponse."""
         client = self._get_client()
-        try:
-            from google.genai import types
+        from google.genai import types
 
+        config = types.GenerateContentConfig(
+            temperature=0.3,
+            response_mime_type="application/json",
+        )
+        if self.max_output_tokens:
+            config.max_output_tokens = self.max_output_tokens
+
+        started = time.perf_counter()
+        try:
             response = client.models.generate_content(
                 model=self.model,
                 contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=0.3,
-                    response_mime_type="application/json",
-                ),
+                config=config,
             )
+        except LLMError:
+            raise
         except Exception as exc:
-            raise self._map_exception(exc) from exc
+            error = self._map_exception(exc)
+            logger.error(
+                "Appel Gemini en échec | modèle=%s | prompt=%d caractères | "
+                "exception=%s | code=%s | statut=%s | classé=%s | détails=%s",
+                self.model,
+                len(prompt),
+                type(exc).__name__,
+                getattr(exc, "code", "-"),
+                getattr(exc, "status", "-"),
+                type(error).__name__,
+                exc,
+                exc_info=not isinstance(error, (QuotaExceededError,)),
+            )
+            raise error from exc
+
+        elapsed = time.perf_counter() - started
+        text = self._extract_text(response, elapsed)
+        logger.info(
+            "Génération Gemini réussie | modèle=%s | durée=%.2fs | réponse=%d caractères",
+            self.model,
+            elapsed,
+            len(text),
+        )
+        return text
+
+    def _extract_text(self, response: Any, elapsed: float) -> str:
+        """Valide la réponse et retourne le texte, ou lève une erreur explicite."""
+        feedback = getattr(response, "prompt_feedback", None)
+        block_reason = getattr(feedback, "block_reason", None) if feedback is not None else None
+        if block_reason:
+            raise LLMBlockedError(
+                details=f"prompt_feedback.block_reason={block_reason} (modèle={self.model})"
+            )
+
+        candidates = list(getattr(response, "candidates", None) or [])
+        finish_reason = ""
+        if candidates:
+            raw_reason = getattr(candidates[0], "finish_reason", None)
+            finish_reason = str(getattr(raw_reason, "value", raw_reason) or "").upper()
+
+        if "MAX_TOKENS" in finish_reason:
+            raise LLMResponseTruncatedError(
+                details=(
+                    f"finish_reason={finish_reason}, durée={elapsed:.2f}s, "
+                    f"modèle={self.model}, max_output_tokens={self.max_output_tokens}"
+                )
+            )
+        blocked = [reason for reason in BLOCKED_FINISH_REASONS if reason in finish_reason]
+        if blocked:
+            raise LLMBlockedError(
+                details=f"finish_reason={finish_reason}, modèle={self.model}"
+            )
+
         text = getattr(response, "text", None)
         if not text or not str(text).strip():
-            raise InvalidResponseError("Le modèle a renvoyé une réponse vide.")
+            raise InvalidResponseError(
+                "Gemini a renvoyé une réponse vide.",
+                details=(
+                    f"finish_reason={finish_reason or 'absent'}, "
+                    f"candidats={len(candidates)}, modèle={self.model}"
+                ),
+            )
         return str(text)
 
     def test_connection(self) -> str:
-        """Effectue un appel minimal réel pour vérifier la clé et le modèle."""
+        """Appel minimal réel pour vérifier la clé, le modèle et la configuration."""
         text = self.generate_json('Réponds uniquement avec le tableau JSON [{"statut": "ok"}].')
         return text[:200]
 
+    # ------------------------------------------------------------------
+    # Classification des erreurs
+    # ------------------------------------------------------------------
     def _map_exception(self, exc: Exception) -> LLMError:
-        message = str(exc)
-        lowered = message.lower()
-        if any(token in lowered for token in ("api key not valid", "api_key_invalid", "invalid api key")):
-            return InvalidAPIKeyError("La clé Gemini est invalide ou refusée par Google.")
-        if "permission_denied" in lowered or "401" in lowered or "403" in lowered:
-            return InvalidAPIKeyError("La clé Gemini ne donne pas accès à ce modèle.")
-        if "resource_exhausted" in lowered or "quota" in lowered or "429" in lowered:
-            return QuotaExceededError(
-                "Le quota Gemini est dépassé ou la limite de débit est atteinte. Réessayez plus tard."
-            )
-        if any(
-            token in lowered
-            for token in ("connection", "timeout", "timed out", "unavailable", "dns", "network")
+        """Traduit une exception en erreur typée, sans jamais perdre le détail."""
+        if isinstance(exc, LLMError):
+            return exc
+
+        details = f"{type(exc).__name__}: {exc}"
+
+        # 1) Erreurs de transport : distinguer délai et connexion.
+        if _is_timeout_exception(exc):
+            return LLMTimeoutError(details=details)
+        if _is_connection_exception(exc):
+            return LLMConnectionError(details=details)
+
+        # 2) Réponse HTTP illisible renvoyée par le SDK (corps non JSON).
+        if type(exc).__name__ == "UnknownApiResponseError" or isinstance(
+            exc, json.JSONDecodeError
         ):
-            return LLMConnectionError(
-                "Impossible de joindre le service Gemini. Vérifiez votre connexion Internet."
+            return InvalidResponseError(
+                "Gemini a renvoyé une réponse illisible (JSON invalide).", details=details
             )
-        return LLMError(f"Erreur du service Gemini : {message}")
+
+        # 3) Erreurs structurées de l'API : on utilise le code et le statut.
+        code = getattr(exc, "code", None)
+        status = str(getattr(exc, "status", "") or "").upper()
+        if isinstance(code, int):
+            mapped = _map_http_status(code, status)
+            if mapped is not None:
+                return mapped(details=details)
+        mapped_status = _map_status_token(status)
+        if mapped_status is not None:
+            return mapped_status(details=details)
+
+        # 4) Dernier recours : jetons textuels, uniquement sans code HTTP.
+        lowered = str(exc).lower()
+        for tokens, error_cls in _TEXT_FALLBACKS:
+            if any(token in lowered for token in tokens):
+                return error_cls(details=details)
+
+        return LLMError("Erreur inattendue du service Gemini.", details=details)
+
+
+def _map_http_status(code: int, status: str) -> type[LLMError] | None:
+    """Association code HTTP → classe d'erreur métier."""
+    if code == 400:
+        return LLMModelError
+    if code == 401:
+        return InvalidAPIKeyError
+    if code == 403:
+        return LLMAccessError
+    if code == 404:
+        return LLMModelError
+    if code == 408:
+        return LLMTimeoutError
+    if code == 429:
+        return QuotaExceededError
+    if code == 504:
+        return LLMTimeoutError
+    if 500 <= code < 600:
+        return LLMUnavailableError
+    if status:
+        return _map_status_token(status)
+    return None
+
+
+def _map_status_token(status: str) -> type[LLMError] | None:
+    table = {
+        "UNAUTHENTICATED": InvalidAPIKeyError,
+        "PERMISSION_DENIED": LLMAccessError,
+        "RESOURCE_EXHAUSTED": QuotaExceededError,
+        "NOT_FOUND": LLMModelError,
+        "INVALID_ARGUMENT": LLMModelError,
+        "FAILED_PRECONDITION": LLMModelError,
+        "DEADLINE_EXCEEDED": LLMTimeoutError,
+        "UNAVAILABLE": LLMUnavailableError,
+        "INTERNAL": LLMUnavailableError,
+    }
+    for token, error_cls in table.items():
+        if token in status:
+            return error_cls
+    return None
+
+
+def _transport_exceptions(*names: str) -> tuple[type[BaseException], ...]:
+    """Récupère les classes de transport du SDK (``httpx`` et/ou ``httpx2``).
+
+    ``google-genai`` s'appuie sur ``httpx2`` (ou ``httpx`` selon les versions) ;
+    les deux sont donc interrogés sans dépendance obligatoire.
+    """
+    found: list[type[BaseException]] = []
+    for module_name in ("httpx", "httpx2"):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        for name in names:
+            cls = getattr(module, name, None)
+            if isinstance(cls, type) and issubclass(cls, BaseException):
+                found.append(cls)
+    return tuple(found)
+
+
+def _is_timeout_exception(exc: Exception) -> bool:
+    timeout_types = _transport_exceptions(
+        "TimeoutException",
+        "ConnectTimeout",
+        "ReadTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+    )
+    if timeout_types and isinstance(exc, timeout_types):
+        return True
+    name = type(exc).__name__.lower()
+    return "timeout" in name or "timedout" in name
+
+
+def _is_connection_exception(exc: Exception) -> bool:
+    connection_types = _transport_exceptions(
+        "ConnectError",
+        "ProxyError",
+        "UnsupportedProtocol",
+        "NetworkError",
+        "ReadError",
+        "WriteError",
+        "RemoteProtocolError",
+        "ConnectionError",
+    )
+    if connection_types and isinstance(exc, connection_types):
+        return True
+    name = type(exc).__name__.lower()
+    return any(token in name for token in ("connecterror", "proxyerror", "connectionerror"))

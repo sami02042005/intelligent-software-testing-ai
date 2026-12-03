@@ -114,7 +114,9 @@ def test_client_masks_api_key():
     [
         ("API key not valid. Please pass a valid API key.", "invalide"),
         ("RESOURCE_EXHAUSTED: quota exceeded", "quota"),
-        ("Connection timed out", "connexion Internet"),
+        # Correction du bug : un dépassement de délai n'est PAS une panne de
+        # connexion Internet, il doit être présenté comme un délai dépassé.
+        ("Connection timed out", "délai"),
         ("403 PERMISSION_DENIED", "accès"),
     ],
 )
@@ -123,6 +125,15 @@ def test_client_maps_provider_errors(message, expected):
     error = client._map_exception(Exception(message))
     assert isinstance(error, LLMError)
     assert expected.lower() in str(error).lower()
+
+
+@pytest.mark.unit
+def test_timeout_text_is_not_classified_as_connection_error():
+    from istai.llm.errors import LLMConnectionError, LLMTimeoutError
+
+    error = GeminiClient(api_key="fake")._map_exception(Exception("Connection timed out"))
+    assert isinstance(error, LLMTimeoutError)
+    assert not isinstance(error, LLMConnectionError)
 
 
 @pytest.mark.unit

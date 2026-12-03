@@ -279,6 +279,11 @@ humaine pendant la soutenance.
 | Quota ou débit dépassé | `QuotaExceededError` invitant à réessayer plus tard |
 | Service injoignable | `LLMConnectionError` orientant vers la connexion Internet |
 | Réponse IA non conforme | `InvalidResponseError` précisant le champ ou le cas fautif |
+| Service Gemini surchargé (HTTP 503) | `LLMUnavailableError` : « temporairement indisponible », jamais « pas de connexion » |
+| Délai dépassé (HTTP 408/504) | `LLMTimeoutError` : délai, avec reprise automatique |
+| Réponse tronquée (`MAX_TOKENS`) | `LLMResponseTruncatedError` : détectée avant tout parsing, rien n'est enregistré |
+| Réponse non JSON / invalide | `InvalidResponseError` : détail du champ ou du cas fautif |
+| Erreur SQLite pendant l'écriture | `PersistenceError` : rollback complet, message distinct des erreurs Gemini |
 | Navigateur absent | Test `skipped` avec motif technique, jamais compté comme réussi |
 | Application cible non démarrée | Exécution en statut `error`, journal pytest conservé |
 | Utilisateur non authentifié | Redirection vers la connexion |
