@@ -26,7 +26,7 @@ Vérifications préalables recommandées :
 
 ```powershell
 python scripts\smoke_test_ui.py     # les 9 pages s'affichent
-pytest tests -q                     # 147 tests unitaires
+pytest tests -q                     # 158 tests unitaires
 ```
 
 ---
@@ -100,7 +100,7 @@ pytest tests -q                     # 147 tests unitaires
 
 - Gemini : clé masquée, test de connexion, aucune clé dans le code ni dans Git.
 - Rappel des chiffres : 6 User Stories, 30 cas, 30 scénarios automatisés, 62 tests collectés,
-  147 tests unitaires, 9 pages.
+  158 tests unitaires, 9 pages.
 - Perspectives : Locust pour la charge, CI GitHub Actions, Appium si application mobile.
 
 ---

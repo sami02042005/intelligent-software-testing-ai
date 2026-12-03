@@ -109,6 +109,10 @@ def _junit_cases(xml_path: Path) -> list[dict[str, Any]]:
         name = case.get("name", "")
         status = "passed"
         message = ""
+        screenshot = ""
+        for prop in case.iter("property"):
+            if prop.get("name") == "screenshot":
+                screenshot = (prop.get("value") or "").strip()
         for child in case:
             if child.tag == "failure":
                 status = "failed"
@@ -129,6 +133,7 @@ def _junit_cases(xml_path: Path) -> list[dict[str, Any]]:
                 "status": status,
                 "duration": float(case.get("time", 0) or 0),
                 "message": message.strip()[:4000],
+                "screenshot": screenshot,
             }
         )
     return cases
@@ -248,6 +253,11 @@ def run_suite(
             param = match.group(1)
         result_browser = param if suite == "cross_browser" and param else browser
         viewport = param if suite == "responsive" else ""
+        message = result["message"]
+        if result.get("screenshot"):
+            # Capture produite par le hook conftest : on garde la trace du chemin
+            # dans le compte rendu pour que l'échec reste diagnosticable.
+            message = f"{message}\n[capture d'écran] {result['screenshot']}".strip()
         run_repo.add_result(
             conn,
             {
@@ -257,7 +267,7 @@ def run_suite(
                 "node_id": full_node,
                 "status": status,
                 "duration": result["duration"],
-                "message": result["message"],
+                "message": message,
                 "browser": result_browser,
                 "viewport": viewport,
             },

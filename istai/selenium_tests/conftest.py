@@ -6,6 +6,13 @@
   TARGET_BASE_URL : aucune double instance n'est créée.
 - Si un navigateur n'est pas installé, les tests sont marqués « skipped »
   avec un message explicite (exigence cross-browser « si installé »).
+- En cas d'échec, une capture d'écran est enregistrée et son chemin est
+  attaché au rapport (section + propriété JUnit ``screenshot``).
+
+Compatibilité pytest : ``TestReport.failed``, ``passed`` et ``skipped`` sont
+des **propriétés** booléennes (``report.failed``), jamais des méthodes. Le hook
+ci-dessous est en outre protégé par un ``try/except`` : une erreur de capture ne
+doit jamais transformer un résultat en ``INTERNALERROR`` pytest.
 """
 from __future__ import annotations
 
@@ -24,9 +31,14 @@ from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 
 from config.settings import BROWSERS, SELENIUM_HEADLESS, VIEWPORTS
+from istai.logging_config import get_logger
+
+logger = get_logger("selenium.conftest")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SCREENSHOT_DIR = PROJECT_ROOT / "data" / "screenshots"
+SCREENSHOT_DIR = Path(
+    os.getenv("ISTAI_SCREENSHOT_DIR") or (PROJECT_ROOT / "data" / "screenshots")
+)
 
 
 def _wait_health(url: str, timeout: float = 30.0) -> bool:
@@ -126,21 +138,59 @@ def driver(browser_name: str, viewport: str | None):
     width, height = VIEWPORTS.get(viewport or "desktop", (1366, 768))
     instance.set_window_size(width, height)
     yield instance
-    instance.quit()
+    # La fermeture ne doit pas masquer le résultat du test.
+    try:
+        instance.quit()
+    except Exception:  # pragma: no cover - navigateur déjà fermé
+        logger.warning("Fermeture du navigateur impossible", exc_info=True)
+
+
+def screenshot_path_for(nodeid: str) -> Path:
+    """Chemin de capture stable et compatible Windows pour un nœud pytest."""
+    safe_name = "".join(
+        char if char.isalnum() or char in "-_. " else "_" for char in nodeid
+    ).replace(" ", "_")
+    return SCREENSHOT_DIR / f"{safe_name[:180]}.png"
+
+
+def capture_screenshot(item, report) -> str | None:
+    """Enregistre une capture d'écran et l'attache au rapport.
+
+    Retourne le chemin écrit, ou ``None``. Ne lève jamais : une capture ratée ne
+    doit pas changer le statut du test.
+    """
+    driver = getattr(item, "funcargs", {}).get("driver")
+    if driver is None:
+        return None
+    try:
+        SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        path = screenshot_path_for(item.nodeid)
+        driver.save_screenshot(str(path))
+    except Exception:
+        logger.warning("Capture d'écran impossible pour %s", item.nodeid, exc_info=True)
+        return None
+    report.sections.append(("capture d'écran", str(path)))
+    # Propriété JUnit : le chemin est exploitable par la plateforme.
+    try:
+        item.user_properties.append(("screenshot", str(path)))
+    except Exception:  # pragma: no cover - API interne modifiée
+        logger.debug("Impossible d'ajouter la propriété screenshot", exc_info=True)
+    return str(path)
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
+    """Capture l'écran lorsqu'un test échoue pendant sa phase d'appel.
+
+    ``report.failed`` est une **propriété** booléenne de ``TestReport`` : elle
+    s'utilise sans parenthèses. Toute exception est absorbée ici pour ne jamais
+    produire un ``INTERNALERROR`` pytest.
+    """
     outcome = yield
     report = outcome.get_result()
-    if report.when == "call" and report.failed():
-        driver = item.funcargs.get("driver")
-        if driver is not None:
-            SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-            safe_name = item.nodeid.replace("/", "_").replace(":", "_")
-            path = SCREENSHOT_DIR / f"{safe_name}.png"
-            try:
-                driver.save_screenshot(str(path))
-                report.sections.append(("screenshot", str(path)))
-            except Exception:
-                pass
+    try:
+        if report.when != "call" or not report.failed:
+            return
+        capture_screenshot(item, report)
+    except Exception:  # pragma: no cover - défense en profondeur
+        logger.exception("Erreur dans le hook de capture (test %s)", item.nodeid)
