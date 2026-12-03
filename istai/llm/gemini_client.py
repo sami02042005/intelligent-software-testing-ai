@@ -24,6 +24,7 @@ from config.settings import (
     GEMINI_MAX_ATTEMPTS,
     GEMINI_MAX_OUTPUT_TOKENS,
     GEMINI_MODEL,
+    GEMINI_RESPONSE_SCHEMA,
     GEMINI_TIMEOUT_SECONDS,
 )
 from istai.llm.errors import (
@@ -43,6 +44,14 @@ from istai.llm.errors import (
 from istai.logging_config import get_logger
 
 logger = get_logger("llm.gemini")
+
+#: Budget de sortie appliqué quand ``GEMINI_MAX_OUTPUT_TOKENS`` vaut 0.
+#: Six cas de test complets tiennent largement dans 4096 tokens ; un budget
+#: explicite évite qu'un défaut de modèle trop bas ne coupe le JSON.
+DEFAULT_MAX_OUTPUT_TOKENS = 4096
+
+#: Plafond utilisé par la reprise après troncature.
+MAX_OUTPUT_TOKENS_CEILING = 16384
 
 #: Raisons d'arrêt qui signalent un contenu filtré.
 BLOCKED_FINISH_REASONS = ("SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII")
@@ -87,6 +96,13 @@ class GeminiClient:
         #: Surcharge utile pour les tests hors ligne ou un proxy d'entreprise.
         self.base_url = base_url
         self._client: Any | None = None
+        #: ``auto``/``on``/``off`` — ``auto`` désactive le schéma si l'API le refuse.
+        self.response_schema_mode = GEMINI_RESPONSE_SCHEMA or "auto"
+        self.schema_enabled = self.response_schema_mode != "off"
+        #: Dernier état observé, exposé pour le diagnostic et les tests.
+        self.last_finish_reason = ""
+        self.last_usage: dict[str, Any] = {}
+        self.last_text_length = 0
 
     # ------------------------------------------------------------------
     # Configuration
@@ -143,34 +159,83 @@ class GeminiClient:
     # ------------------------------------------------------------------
     # Génération
     # ------------------------------------------------------------------
-    def generate_json(self, prompt: str) -> str:
-        """Envoie ``prompt`` et retourne le texte brut de la réponse."""
-        client = self._get_client()
+    def _build_config(
+        self,
+        *,
+        response_schema: dict[str, Any] | None,
+        temperature: float | None,
+        max_output_tokens: int | None,
+    ):
+        """Construit la configuration de génération (sortie JSON, schéma, budget)."""
         from google.genai import types
 
-        config = types.GenerateContentConfig(
-            temperature=0.3,
-            response_mime_type="application/json",
-        )
-        if self.max_output_tokens:
-            config.max_output_tokens = self.max_output_tokens
+        budget = max_output_tokens if max_output_tokens is not None else self.max_output_tokens
+        if not budget:
+            budget = DEFAULT_MAX_OUTPUT_TOKENS
 
+        config = types.GenerateContentConfig(
+            temperature=0.2 if temperature is None else temperature,
+            response_mime_type="application/json",
+            max_output_tokens=int(budget),
+        )
+        if response_schema is not None and self.schema_enabled:
+            # Contrainte de décodage : le modèle ne peut produire qu'un JSON
+            # conforme au schéma (donc syntaxiquement valide et complet).
+            config.response_schema = response_schema
+        return config
+
+    def generate_json(
+        self,
+        prompt: str,
+        *,
+        response_schema: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+    ) -> str:
+        """Envoie ``prompt`` et retourne le texte brut de la réponse.
+
+        ``response_schema`` active la sortie structurée. Si le modèle ou l'API
+        refuse le schéma (HTTP 400), il est désactivé pour la session et
+        l'appel est rejoué immédiatement **une seule fois** sans schéma : la
+        génération ne dépend donc pas de cette fonctionnalité.
+        """
+        client = self._get_client()
+
+        sent_schema = response_schema is not None and self.schema_enabled
         started = time.perf_counter()
         try:
             response = client.models.generate_content(
                 model=self.model,
                 contents=prompt,
-                config=config,
+                config=self._build_config(
+                    response_schema=response_schema,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                ),
             )
         except LLMError:
             raise
         except Exception as exc:
+            if sent_schema and self.response_schema_mode == "auto" and _is_schema_rejection(exc):
+                self.schema_enabled = False
+                logger.warning(
+                    "Le schéma de réponse est refusé par l'API (%s) : sortie structurée "
+                    "désactivée pour cette session, nouvel appel sans schéma.",
+                    getattr(exc, "code", "-"),
+                )
+                return self.generate_json(
+                    prompt,
+                    response_schema=None,
+                    temperature=temperature,
+                    max_output_tokens=max_output_tokens,
+                )
             error = self._map_exception(exc)
             logger.error(
-                "Appel Gemini en échec | modèle=%s | prompt=%d caractères | "
+                "Appel Gemini en échec | modèle=%s | prompt=%d caractères | schéma=%s | "
                 "exception=%s | code=%s | statut=%s | classé=%s | détails=%s",
                 self.model,
                 len(prompt),
+                sent_schema,
                 type(exc).__name__,
                 getattr(exc, "code", "-"),
                 getattr(exc, "status", "-"),
@@ -183,10 +248,14 @@ class GeminiClient:
         elapsed = time.perf_counter() - started
         text = self._extract_text(response, elapsed)
         logger.info(
-            "Génération Gemini réussie | modèle=%s | durée=%.2fs | réponse=%d caractères",
+            "Génération Gemini réussie | modèle=%s | durée=%.2fs | réponse=%d caractères "
+            "| finish_reason=%s | tokens=%s | schéma=%s",
             self.model,
             elapsed,
             len(text),
+            self.last_finish_reason or "absent",
+            self.last_usage or "absent",
+            sent_schema,
         )
         return text
 
@@ -201,15 +270,31 @@ class GeminiClient:
 
         candidates = list(getattr(response, "candidates", None) or [])
         finish_reason = ""
+        finish_message = ""
         if candidates:
             raw_reason = getattr(candidates[0], "finish_reason", None)
             finish_reason = str(getattr(raw_reason, "value", raw_reason) or "").upper()
+            finish_message = str(getattr(candidates[0], "finish_message", "") or "")
+
+        usage = getattr(response, "usage_metadata", None)
+        self.last_usage = (
+            {
+                "prompt": getattr(usage, "prompt_token_count", None),
+                "candidates": getattr(usage, "candidates_token_count", None),
+                "thoughts": getattr(usage, "thoughts_token_count", None),
+                "total": getattr(usage, "total_token_count", None),
+            }
+            if usage is not None
+            else {}
+        )
+        self.last_finish_reason = finish_reason
 
         if "MAX_TOKENS" in finish_reason:
             raise LLMResponseTruncatedError(
                 details=(
                     f"finish_reason={finish_reason}, durée={elapsed:.2f}s, "
-                    f"modèle={self.model}, max_output_tokens={self.max_output_tokens}"
+                    f"modèle={self.model}, max_output_tokens={self.max_output_tokens}, "
+                    f"tokens={self.last_usage or 'inconnus'}"
                 )
             )
         blocked = [reason for reason in BLOCKED_FINISH_REASONS if reason in finish_reason]
@@ -276,6 +361,16 @@ class GeminiClient:
                 return error_cls(details=details)
 
         return LLMError("Erreur inattendue du service Gemini.", details=details)
+
+
+def _is_schema_rejection(exc: Exception) -> bool:
+    """Vrai si l'API refuse le schéma de réponse (HTTP 400 lié au schéma)."""
+    code = getattr(exc, "code", None)
+    if code != 400:
+        return False
+    lowered = str(exc).lower()
+    tokens = ("response_schema", "responseschema", "response schema", "invalid schema", "schema")
+    return any(token in lowered for token in tokens)
 
 
 def _map_http_status(code: int, status: str) -> type[LLMError] | None:

@@ -155,10 +155,40 @@ class LLMResponseTruncatedError(LLMError):
 
 
 class InvalidResponseError(LLMError):
-    """La réponse est exploitable techniquement mais pas comme JSON de cas de test."""
+    """La réponse est exploitable techniquement mais pas comme JSON de cas de test.
+
+    ``reason`` précise la cause exacte, sans jamais la déguiser :
+
+    - ``empty`` : réponse vide ;
+    - ``no_json`` : aucun document JSON (réponse en prose) ;
+    - ``truncated`` : document commencé mais non refermé (réponse coupée) ;
+    - ``syntax`` : document complet mais mal formé ;
+    - ``shape`` : JSON valide mais forme inattendue ;
+    - ``field`` : champ obligatoire absent ;
+    - ``value`` : champ présent mais inexploitable.
+    """
 
     default_message = "La réponse de Gemini n'est pas un JSON de cas de test exploitable."
     default_hint = (
         "Relancez la génération. Si le problème persiste, changez de modèle dans .env : "
         "certains modèles respectent mal la sortie JSON imposée."
     )
+
+    REASONS = ("empty", "no_json", "truncated", "syntax", "shape", "field", "value")
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        hint: str | None = None,
+        details: str | None = None,
+        retryable: bool | None = None,
+        reason: str | None = None,
+    ) -> None:
+        super().__init__(message, hint=hint, details=details, retryable=retryable)
+        self.reason = reason
+
+    def as_dict(self) -> dict[str, Any]:
+        payload = super().as_dict()
+        payload["reason"] = self.reason
+        return payload

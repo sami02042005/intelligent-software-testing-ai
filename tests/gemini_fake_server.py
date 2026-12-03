@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, Callable
 
 HTTP_ERRORS = {
     400: ("INVALID_ARGUMENT", "Invalid JSON payload received. Unknown name 'response_mime_type'"),
@@ -35,6 +35,9 @@ class FakeGeminiServer:
 
     mode: str = "ok"
     text: str = '[]'
+    #: Réponse calculée depuis le corps de la requête (prioritaire sur ``text``).
+    text_factory: Callable[[str], str] | None = None
+    finish_reason: str = "STOP"
     delay: float = 0.0
     sequence: list[str] = field(default_factory=list)
     requests: list[dict[str, Any]] = field(default_factory=list)
@@ -68,15 +71,21 @@ class FakeGeminiServer:
         return len(self.requests)
 
     # ------------------------------------------------------------------
-    def _payload_ok(self) -> dict[str, Any]:
+    def _payload_ok(self, body: str = "") -> dict[str, Any]:
+        text = self.text_factory(body) if self.text_factory is not None else self.text
         return {
             "candidates": [
                 {
-                    "content": {"parts": [{"text": self.text}], "role": "model"},
-                    "finishReason": "STOP",
+                    "content": {"parts": [{"text": text}], "role": "model"},
+                    "finishReason": self.finish_reason,
                 }
             ],
-            "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 80},
+            "usageMetadata": {
+                "promptTokenCount": 120,
+                "candidatesTokenCount": 80,
+                "thoughtsTokenCount": 0,
+                "totalTokenCount": 200,
+            },
         }
 
     def _build_handler(self):
@@ -97,7 +106,7 @@ class FakeGeminiServer:
 
                 mode = server.next_mode()
                 if mode == "ok":
-                    return self._send(200, server._payload_ok())
+                    return self._send(200, server._payload_ok(body))
                 if mode == "max_tokens":
                     return self._send(
                         200,
@@ -123,6 +132,20 @@ class FakeGeminiServer:
                     )
                 if mode == "empty":
                     return self._send(200, {"candidates": []})
+                if mode == "schema_rejected":
+                    return self._send(
+                        400,
+                        {
+                            "error": {
+                                "code": 400,
+                                "status": "INVALID_ARGUMENT",
+                                "message": (
+                                    "Invalid JSON payload received. Unknown name "
+                                    "\"response_schema\" at 'generation_config': Cannot find field."
+                                ),
+                            }
+                        },
+                    )
                 if mode == "invalid_json":
                     return self._send_raw(200, b"{ceci n'est pas du json")
                 if mode.startswith("http:"):

@@ -9,6 +9,7 @@ from config.settings import (
     GEMINI_MAX_ATTEMPTS,
     GEMINI_MAX_OUTPUT_TOKENS,
     GEMINI_MODEL,
+    GEMINI_RESPONSE_SCHEMA,
     GEMINI_TIMEOUT_SECONDS,
     PLATFORM_DB_PATH,
     SELENIUM_BROWSER,
@@ -36,12 +37,13 @@ with col2:
     st.markdown(
         f"**Délai / tentatives :** {GEMINI_TIMEOUT_SECONDS:.0f} s / {GEMINI_MAX_ATTEMPTS}"
     )
+    st.markdown(f"**Sortie structurée :** `{GEMINI_RESPONSE_SCHEMA}`")
     st.caption(
-        "Un appel Gemini par User Story."
+        "Un appel Gemini par User Story, schéma JSON imposé au modèle"
         + (
-            f" Budget de sortie : {GEMINI_MAX_OUTPUT_TOKENS} tokens."
+            f" — budget de sortie : {GEMINI_MAX_OUTPUT_TOKENS} tokens."
             if GEMINI_MAX_OUTPUT_TOKENS
-            else ""
+            else " — budget de sortie : 4096 tokens (défaut)."
         )
     )
 

@@ -48,7 +48,7 @@ class ScriptedClient(GeminiClient):
         self.cases_per_call = cases_per_call
         self.prompts: list[str] = []
 
-    def generate_json(self, prompt: str) -> str:
+    def generate_json(self, prompt: str, **kwargs) -> str:
         self.prompts.append(prompt)
         story_id = _story_id_from_prompt(prompt)
         item = self.responses.pop(0) if self.responses else "ok"
@@ -154,9 +154,18 @@ def test_database_error_is_reported_as_persistence_error(platform_db, monkeypatc
 
 
 @pytest.mark.unit
-def test_invalid_cases_are_skipped_but_valid_ones_are_saved(platform_db):
+def test_invalid_case_is_never_saved_alongside_valid_ones(platform_db):
+    """Un cas incomplet n'est plus ignoré en silence.
+
+    Comportement corrigé : la réponse est refusée, une **réparation** est
+    demandée (2e appel), et si la réparation reproduit le défaut la génération
+    est annulée sans rien écrire. Aucun cas valide n'est enregistré à côté
+    d'un cas rejeté.
+    """
+    from istai.llm.errors import InvalidResponseError
+
     class MixedClient(ScriptedClient):
-        def generate_json(self, prompt: str) -> str:
+        def generate_json(self, prompt: str, **kwargs) -> str:
             self.prompts.append(prompt)
             story_id = _story_id_from_prompt(prompt)
             return json.dumps(
@@ -166,10 +175,13 @@ def test_invalid_cases_are_skipped_but_valid_ones_are_saved(platform_db):
                 ]
             )
 
-    result = generate_for_stories(platform_db, ["US-06"], client=MixedClient([]))
-    assert result["created"] == 1
-    assert any("ignoré" in warning for warning in result["warnings"])
-    assert len(test_repo.list_test_cases(platform_db, story_id="US-06")) == 1
+    before = len(test_repo.list_test_cases(platform_db, include_obsolete=True))
+    client = MixedClient([])
+    with pytest.raises(InvalidResponseError, match="champs obligatoires"):
+        generate_for_stories(platform_db, ["US-06"], client=client)
+
+    assert len(client.prompts) == 2  # appel nominal + une réparation
+    assert len(test_repo.list_test_cases(platform_db, include_obsolete=True)) == before
 
 
 @pytest.mark.unit
@@ -178,7 +190,7 @@ def test_truncated_or_invalid_json_aborts_without_writing(empty_platform_db):
     empty_platform_db.commit()
 
     class BrokenJsonClient(ScriptedClient):
-        def generate_json(self, prompt: str) -> str:
+        def generate_json(self, prompt: str, **kwargs) -> str:
             self.prompts.append(prompt)
             return '[{"user_story_id": "US-01", "objec'
 
