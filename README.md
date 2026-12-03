@@ -185,7 +185,7 @@ intelligent-software-testing-ai/
 │   ├── export_test_cases.py      # Export JSON/CSV en ligne de commande
 │   ├── run_suite.py              # Exécute une suite depuis la ligne de commande
 │   └── smoke_test_ui.py          # Vérifie le rendu des 9 pages sans navigateur
-├── tests/                        # 105 tests unitaires et d'intégration
+├── tests/                        # 147 tests unitaires et d'intégration
 └── docs/
     ├── RAPPORT.md                # Rapport de conception et de réalisation
     ├── GUIDE_SOUTENANCE.md       # Déroulé de la démonstration en 10 minutes
@@ -293,12 +293,22 @@ Réglages utiles du fichier `.env` :
 |---|---|---|
 | `GEMINI_TIMEOUT_SECONDS` | `180` | Délai maximal d'un appel (le SDK n'en applique aucun par défaut) |
 | `GEMINI_MAX_ATTEMPTS` | `3` | Tentatives totales pour les erreurs transitoires (503, 429, délais) |
-| `GEMINI_MAX_OUTPUT_TOKENS` | `0` | Budget de sortie (0 = valeur du modèle) |
+| `GEMINI_MAX_OUTPUT_TOKENS` | `0` | Budget de sortie (0 = 4096 tokens, défaut de la plateforme) |
+| `GEMINI_RESPONSE_SCHEMA` | `auto` | Sortie structurée : `auto` (schéma envoyé, désactivé si l'API le refuse), `on`, `off` |
 
 La génération envoie **un appel par User Story** (≈ 5,5 ko de prompt, 5 cas), et non un
 appel unique de 30 cas : prompts plus courts, réponses plus courtes, beaucoup moins de
 surcharges, de délais dépassés et de réponses tronquées. L'écriture en base est
 **transactionnelle** : en cas d'échec, aucun cas partiel n'est enregistré.
+
+Le modèle reçoit un **schéma de réponse** (`response_schema`) : il ne peut produire qu'un JSON
+conforme, avec les neuf champs obligatoires. Les données de test sont demandées en paires
+`{"cle": …, "valeur": …}` (l'API Gemini refuse `additionalProperties`) puis reconverties en
+dictionnaire : aucune perte. Si le schéma est refusé par l'API, l'appel est rejoué sans schéma.
+
+Quand une réponse reste inexploitable (tronquée, mal formée, champ manquant), une **réparation
+unique** est demandée au modèle avec le défaut constaté et un extrait de la réponse refusée. Si
+elle échoue aussi, rien n'est enregistré.
 
 ---
 
@@ -438,7 +448,11 @@ Champs obligatoires présents dans les exports :
 | « Réponse incomplète (limite de tokens) » (`LLMResponseTruncatedError`) | `finish_reason=MAX_TOKENS` | Réduire le nombre de cas par User Story ou augmenter `GEMINI_MAX_OUTPUT_TOKENS` |
 | « Accès au modèle refusé » (`LLMAccessError`) | HTTP 403 : modèle indisponible pour cette clé/région | Choisir un autre `GEMINI_MODEL` |
 | « Enregistrement des cas de test a échoué » (`PersistenceError`) | Base SQLite verrouillée ou illisible | Fermer l'autre instance, vérifier `data/platform.db` |
-| « Réponse IA invalide » | Le modèle n'a pas respecté le JSON | Relancer la génération ; le prompt impose un schéma strict |
+| « La réponse JSON est incomplète » (`reason=truncated`) | Réponse coupée avant la fin | La plateforme rejoue l'appel avec un budget doublé ; sinon augmenter `GEMINI_MAX_OUTPUT_TOKENS` ou réduire le nombre de cas |
+| « Le JSON est mal formé … ligne L, colonne C » (`reason=syntax`) | Souvent un guillemet double non échappé dans une valeur | Réparation automatique demandée ; le prompt interdit désormais les guillemets doubles |
+| « … ne contient pas les champs obligatoires » (`reason=field`) | Cas incomplet | Réparation automatique ; si elle échoue, aucune écriture (pas de cas partiel) |
+| « … ne contient aucun JSON » (`reason=no_json`) | Réponse en texte libre | Réparation automatique ; vérifier `GEMINI_MODEL` |
+| « Réponse IA invalide » | Le modèle n'a pas respecté le JSON | Relancer la génération ; le prompt et le schéma imposent un format strict |
 
 > Toute erreur affiche désormais un **type** (`LLMError`, `PersistenceError`, …), une
 > **action conseillée** et des **détails techniques** repliés. La cause exacte
@@ -464,7 +478,7 @@ Toutes les vérifications ci-dessous ont été exécutées sur le code livré :
 | Moteur d'exécution (cible isolée + pytest + JUnit + persistance) | ✅ exécuté : résultats et statuts écrits en base |
 | 4 suites réellement implémentées | ✅ 62 tests collectés par pytest |
 | Les 9 pages Streamlit s'affichent sans erreur | ✅ `python scripts\smoke_test_ui.py` |
-| 105 tests unitaires et d'intégration | ✅ `pytest tests -q` |
+| 147 tests unitaires et d'intégration | ✅ `pytest tests -q` |
 | Classification des erreurs Gemini (503, délais, quota, modèle, troncature) | ✅ 20 tests avec le vrai SDK contre un serveur HTTP local |
 | Génération de bout en bout (SDK + HTTP + parsing + SQLite) | ✅ 5 tests hors ligne : 5 cas persistés, reprise après 503 |
 | Génération Gemini réelle | ⚠️ dépend de votre clé : à exécuter chez vous (section 7) |

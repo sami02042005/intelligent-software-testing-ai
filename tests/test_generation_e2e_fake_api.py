@@ -8,6 +8,7 @@ Aucune clé n'est utilisée et aucune requête n'atteint Google.
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -125,3 +126,87 @@ def test_invalid_model_is_reported_without_writing(platform_db, fake_gemini):
     with pytest.raises(LLMModelError):
         generate_for_stories(platform_db, ["US-01"], client=_client(fake_gemini))
     assert len(test_repo.list_test_cases(platform_db, include_obsolete=True)) == before
+
+
+@pytest.mark.unit
+def test_six_tests_per_story_with_structured_output(platform_db, fake_gemini):
+    """Scénario exact du rapport : 6 cas pour une User Story, sortie structurée.
+
+    Le vrai SDK envoie le schéma, reçoit ``{"test_cases": [...]}`` avec des
+    paires clé/valeur et 6 cas, puis la chaîne complète (parsing → SQLite)
+    aboutit sans réparation.
+    """
+    fake_gemini.mode = "ok"
+    cases = [
+        {
+            "user_story_id": "US-01",
+            "objective": f"Cas n°{index} : vérifier la règle de saisie",
+            "preconditions": "Aucune session ouverte",
+            "test_data": [{"cle": "email", "valeur": f"demo{index}@example.com"}],
+            "steps": ["Ouvrir /register", "Saisir les champs", "Valider le formulaire"],
+            "expected_result": "Le compte est créé et la session est ouverte",
+            "test_type": "positive" if index % 2 else "negative",
+            "technique": "Classes d'équivalence",
+            "acceptance_criterion": "AC-02",
+            "automation_id": "US01_REGISTER_VALID" if index == 1 else "null",
+        }
+        for index in range(1, 7)
+    ]
+    fake_gemini.text = json.dumps({"test_cases": cases}, ensure_ascii=False)
+
+    client = _client(fake_gemini)
+    result = generate_for_stories(platform_db, ["US-01"], tests_per_story=6, client=client)
+
+    assert result["calls"] == 1  # aucune réparation nécessaire
+    assert result["created"] == 6
+    assert fake_gemini.request_count() == 1
+
+    body = json.loads(fake_gemini.requests[-1]["body"])
+    assert body["generationConfig"]["responseSchema"]["properties"]["test_cases"]
+
+    persisted = test_repo.list_test_cases(platform_db, story_id="US-01")
+    assert len(persisted) == 6
+    assert persisted[0]["test_data"] == {"email": "demo1@example.com"}
+    assert persisted[1]["automation_id"] is None
+
+
+@pytest.mark.unit
+def test_six_stories_with_six_cases_each_and_repairs(platform_db, fake_gemini):
+    """Scénario du rapport : 6 User Stories × 6 cas, avec réponse à réparer.
+
+    Chaque premier appel renvoie un JSON mal formé (guillemet double non
+    échappé) ; le prompt de réparation, lui, reçoit une réponse conforme. Le
+    vrai SDK, la sérialisation HTTP, le parsing et SQLite sont exercés.
+    """
+    repair_requests: list[str] = []
+
+    def answer(body: str) -> str:
+        prompt = json.loads(body)["contents"][0]["parts"][0]["text"]
+        story_id = re.search(r'"id":\s*"(US-\d+)"', prompt).group(1)
+        if "CORRECTION DEMANDÉE" in prompt:
+            repair_requests.append(story_id)
+        else:
+            # première réponse : guillemets doubles non échappés dans une valeur
+            payload = json.loads(_cases_payload(story_id, 6))
+            payload[0]["expected_result"] = "MARQUEUR"
+            text = json.dumps(payload, ensure_ascii=False)
+            return text.replace(
+                "MARQUEUR", 'Le message "Compte créé" s\'affiche', 1
+            )
+        return _cases_payload(story_id, 6)
+
+    fake_gemini.text_factory = answer
+    client = _client(fake_gemini)
+
+    stories = [f"US-0{index}" for index in range(1, 7)]
+    result = generate_for_stories(platform_db, stories, tests_per_story=6, client=client)
+
+    assert result["created"] == 36
+    assert result["calls"] == 12  # 6 appels + 6 réparations
+    assert sorted(repair_requests) == sorted(stories)
+
+    ids = [case["id"] for case in test_repo.list_test_cases(platform_db, include_obsolete=True)]
+    assert len(ids) == len(set(ids)), "aucun doublon d'identifiant"
+    generation = test_repo.list_generations(platform_db)[0]
+    assert generation["status"] == "success"
+    assert generation["test_count"] == 36

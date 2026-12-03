@@ -282,7 +282,9 @@ humaine pendant la soutenance.
 | Service Gemini surchargé (HTTP 503) | `LLMUnavailableError` : « temporairement indisponible », jamais « pas de connexion » |
 | Délai dépassé (HTTP 408/504) | `LLMTimeoutError` : délai, avec reprise automatique |
 | Réponse tronquée (`MAX_TOKENS`) | `LLMResponseTruncatedError` : détectée avant tout parsing, rien n'est enregistré |
-| Réponse non JSON / invalide | `InvalidResponseError` : détail du champ ou du cas fautif |
+| Réponse non JSON / invalide | `InvalidResponseError` avec cause classée : `no_json`, `truncated`, `syntax` (ligne/colonne), `shape`, `field`, `value` |
+| Réponse coupée malgré `finish_reason=STOP` | Détectée par le parseur (document non refermé) → nouvelle tentative avec budget doublé |
+| Champ obligatoire manquant | Une réparation guidée est demandée ; sinon aucune donnée n'est écrite |
 | Erreur SQLite pendant l'écriture | `PersistenceError` : rollback complet, message distinct des erreurs Gemini |
 | Navigateur absent | Test `skipped` avec motif technique, jamais compté comme réussi |
 | Application cible non démarrée | Exécution en statut `error`, journal pytest conservé |

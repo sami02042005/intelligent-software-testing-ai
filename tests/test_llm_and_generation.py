@@ -165,7 +165,7 @@ def test_generation_failure_is_persisted(empty_platform_db):
         def __init__(self):
             super().__init__(api_key="clef-de-test")
 
-        def generate_json(self, prompt: str) -> str:
+        def generate_json(self, prompt: str, **kwargs) -> str:
             raise InvalidResponseError("Réponse IA invalide (test)")
 
     with pytest.raises(InvalidResponseError):
@@ -192,7 +192,7 @@ def test_generation_persists_cases_and_marks_previous_ones_obsolete(empty_platfo
         def __init__(self):
             super().__init__(api_key="clef-de-test")
 
-        def generate_json(self, prompt: str) -> str:
+        def generate_json(self, prompt: str, **kwargs) -> str:
             return json.dumps([dict(VALID_CASE, user_story_id="US-05", automation_id=None)])
 
     result = generate_for_stories(

@@ -17,20 +17,77 @@ from typing import Any, Iterable
 
 from istai.selenium_tests.catalog import CATALOG
 
+#: Champs obligatoires de chaque cas, dans l'ordre imposé au modèle.
+CASE_FIELDS = (
+    "user_story_id",
+    "objective",
+    "preconditions",
+    "test_data",
+    "steps",
+    "expected_result",
+    "test_type",
+    "technique",
+    "acceptance_criterion",
+)
+
+#: Exemple de cas complet, montré au modèle (une valeur = une chaîne).
 OUTPUT_SCHEMA = {
     "user_story_id": "US-01",
     "objective": "Objectif mesurable du test",
     "preconditions": "État initial requis",
-    "test_data": {"champ": "valeur"},
+    "test_data": [{"cle": "email", "valeur": "demo@example.com"}],
     "steps": ["Étape 1", "Étape 2"],
     "expected_result": "Résultat observable attendu",
-    "test_type": "positive | negative",
+    "test_type": "positive",
     "technique": (
-        "Classes d'équivalence | Valeurs limites | Table de décision | "
-        "Transition d'états | Scénario nominal | Robustesse"
+        "Classes d'équivalence, valeurs limites, table de décision, "
+        "transition d'états, scénario nominal ou robustesse"
     ),
     "acceptance_criterion": "AC-01",
-    "automation_id": "Identifiant du catalogue ou null",
+    "automation_id": "Registre de l'interface",
+}
+
+#: Schéma de réponse imposé à l'API Gemini (JSON Schema accepté par le SDK).
+#:
+#: ``test_data`` est une **liste de paires clé/valeur** : l'API Gemini
+#: (Developer API) refuse ``additionalProperties``, seule cette forme permet
+#: de garantir un objet libre tout en restant valide côté schéma.
+#: ``automation_id`` reste une chaîne : le modèle écrit ``"null"`` ou
+#: ``"US01_REGISTER_VALID"``, et le parseur convertit ``"null"`` en ``None``.
+TEST_CASES_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "test_cases": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "user_story_id": {"type": "string"},
+                    "objective": {"type": "string"},
+                    "preconditions": {"type": "string"},
+                    "test_data": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "cle": {"type": "string"},
+                                "valeur": {"type": "string"},
+                            },
+                            "required": ["cle", "valeur"],
+                        },
+                    },
+                    "steps": {"type": "array", "items": {"type": "string"}},
+                    "expected_result": {"type": "string"},
+                    "test_type": {"type": "string", "enum": ["positive", "negative"]},
+                    "technique": {"type": "string"},
+                    "acceptance_criterion": {"type": "string"},
+                    "automation_id": {"type": "string"},
+                },
+                "required": list(CASE_FIELDS),
+            },
+        }
+    },
+    "required": ["test_cases"],
 }
 
 
@@ -60,6 +117,7 @@ def _design_rules(tests_per_story: int) -> str:
   transition d'états.
 - Chaque cas doit être indépendant, reproductible et vérifiable par son résultat attendu.
 - Les données de test doivent être concrètes (pas de placeholders comme <valeur>).
+- Tous les champs de chaque cas sont remplis : un cas incomplet est rejeté.
 - Ne crée pas de doublons. Utilise les codes de critères d'acceptation fournis.
 - Si le cas correspond à un scénario automatisable du catalogue, renseigne son automation_id.
   Sinon, mets automation_id à null (le cas restera manuel). N'invente jamais un automation_id."""
@@ -67,16 +125,27 @@ def _design_rules(tests_per_story: int) -> str:
 
 def _output_format() -> str:
     return f"""FORMAT DE SORTIE OBLIGATOIRE
-Retourne UNIQUEMENT un tableau JSON valide (sans Markdown, sans commentaire) dont chaque
-élément respecte exactement cette structure :
+Retourne UNIQUEMENT un objet JSON valide, sans Markdown, sans clôture ```, sans commentaire
+et sans aucun texte avant ou après, de cette forme exacte :
+
+{{"test_cases": [ <cas n°1>, <cas n°2>, … ]}}
+
+Structure d'un cas (les neuf clés ci-dessous sont OBLIGATOIRES et toujours présentes) :
 {json.dumps(OUTPUT_SCHEMA, ensure_ascii=False, indent=2)}
 
-Contraintes de valeurs :
-- test_type vaut "positive" ou "negative".
-- steps est un tableau d'au moins deux chaînes.
-- test_data est un objet JSON (utilise {{}} si aucune donnée).
-- acceptance_criterion reprend un code AC de la User Story concernée.
-- Les neuf champs de la structure sont obligatoires pour chaque cas."""
+Contraintes de valeurs — elles évitent un JSON refusé :
+- user_story_id : exactement l'identifiant fourni dans la User Story.
+- objective, preconditions, expected_result, technique, acceptance_criterion : chaînes non vides.
+- test_data : tableau de paires {{"cle": "nom du champ", "valeur": "valeur saisie"}}
+  (utilise [] si aucune donnée n'est nécessaire).
+- steps : tableau d'au moins deux chaînes, une étape = une action.
+- test_type : exactement "positive" ou "negative".
+- acceptance_criterion : un code AC réellement présent dans la User Story.
+- automation_id : un identifiant du catalogue, sinon "null".
+- N'utilise JAMAIS de guillemet double (") à l'intérieur d'une valeur : pour citer un
+  libellé d'interface, emploie des apostrophes ou des guillemets simples ('…'). Un
+  guillemet double non échappé rend le JSON invalide.
+- Chaque valeur tient sur une seule ligne, sans retour à la ligne."""
 
 
 def _catalog_json() -> str:
@@ -135,4 +204,39 @@ CATALOGUE DES SCÉNARIOS AUTOMATISABLES
 {_catalog_json()}
 
 {_output_format()}
+"""
+
+
+def build_repair_prompt(
+    original_prompt: str,
+    *,
+    defect: str,
+    received: str,
+    tests_per_story: int,
+) -> str:
+    """Prompt de **réparation** : rejoue la demande en expliquant le défaut.
+
+    Envoy uniquement après une réponse inexploitable (JSON mal formé,
+    tronqué, forme inattendue ou champ manquant). Il ne s'agit pas d'un
+    deuxième appel identique : le défaut constaté et un extrait de la réponse
+    fautive sont fournis au modèle.
+    """
+    excerpt = (received or "").strip()
+    if len(excerpt) > 1200:
+        excerpt = excerpt[:600] + " … " + excerpt[-600:]
+    return f"""{original_prompt}
+
+CORRECTION DEMANDÉE
+La réponse précédente a été refusée par le validateur automatique pour la raison suivante :
+{defect}
+
+Extrait de la réponse refusée (ne le recopie pas tel quel) :
+{excerpt}
+
+Réponds à nouveau, en respectant strictement le FORMAT DE SORTIE OBLIGATOIRE :
+- un unique objet JSON {{"test_cases": [...]}} ;
+- exactement {tests_per_story} cas, tous complets (les neuf clés obligatoires) ;
+- aucune clôture Markdown, aucun texte autour du JSON ;
+- aucun guillemet double à l'intérieur des valeurs ;
+- test_data sous forme de paires {{"cle": …, "valeur": …}}.
 """

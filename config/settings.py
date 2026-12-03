@@ -54,6 +54,10 @@ GEMINI_MAX_ATTEMPTS = _int_from_env("GEMINI_MAX_ATTEMPTS", 3, 1)
 #: Budget de tokens de sortie (0 = laisser la valeur du modèle).
 GEMINI_MAX_OUTPUT_TOKENS = _int_from_env("GEMINI_MAX_OUTPUT_TOKENS", 0, 0)
 
+#: Sortie structurée : ``auto`` (schéma envoyé puis désactivé si l'API le refuse),
+#: ``on`` (toujours) ou ``off``.
+GEMINI_RESPONSE_SCHEMA = os.getenv("GEMINI_RESPONSE_SCHEMA", "auto").strip().lower()
+
 SELENIUM_BROWSER = os.getenv("SELENIUM_BROWSER", "chrome").strip().lower()
 SELENIUM_HEADLESS = os.getenv("SELENIUM_HEADLESS", "true").strip().lower() in {"1", "true", "yes", "on"}
 

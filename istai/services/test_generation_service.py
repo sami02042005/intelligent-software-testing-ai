@@ -25,10 +25,10 @@ from typing import Any, Callable
 from config.settings import GEMINI_MODEL
 from istai.database import test_cases as test_repo
 from istai.database import user_stories as story_repo
-from istai.llm.errors import LLMError
-from istai.llm.gemini_client import GeminiClient
+from istai.llm.errors import InvalidResponseError, LLMError, LLMResponseTruncatedError
+from istai.llm.gemini_client import DEFAULT_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS_CEILING, GeminiClient
 from istai.llm.parser import parse_test_cases
-from istai.llm.prompts import build_story_prompt
+from istai.llm.prompts import TEST_CASES_SCHEMA, build_repair_prompt, build_story_prompt
 from istai.logging_config import get_logger
 from istai.selenium_tests.catalog import CATALOG
 from istai.services.errors import GenerationIncompleteError, PersistenceError
@@ -41,6 +41,109 @@ ProgressCallback = Callable[[int, int, str], None]
 
 MIN_CASES_PER_STORY = 1
 MAX_CASES_PER_STORY = 10
+
+#: Une seule tentative de réparation par User Story (jamais de boucle).
+MAX_REPAIR_ATTEMPTS = 1
+
+
+def _defect_summary(exc: InvalidResponseError) -> str:
+    """Texte court décrivant le défaut, injecté dans le prompt de réparation."""
+    labels = {
+        "empty": "réponse vide",
+        "no_json": "aucun JSON dans la réponse (texte libre)",
+        "truncated": "JSON incomplet : la réponse s'arrête avant la fin",
+        "syntax": "JSON mal formé (syntaxe invalide)",
+        "shape": "forme JSON inattendue (tableau ou objet « test_cases » attendu)",
+        "field": "champ obligatoire manquant dans un cas",
+        "value": "valeur de champ inexploitable",
+    }
+    label = labels.get(exc.reason or "", "réponse inexploitable")
+    return f"{label}. Détail : {exc.message}"
+
+
+def _generate_cases_for_story(
+    client: GeminiClient,
+    details: dict[str, Any],
+    story_id: str,
+    tests_per_story: int,
+    warnings: list[str],
+) -> tuple[list[dict[str, Any]], int]:
+    """Produit les cas d'**une** User Story avec une reprise limitée.
+
+    Séquence : appel nominal → (si troncature) nouvel appel avec un budget de
+    sortie doublé → (si réponse inexploitable) **une** réparation guidée par le
+    défaut constaté. Aucune écriture n'a lieu ici : rien ne peut donc être
+    dupliqué.
+    """
+    prompt = build_story_prompt(details, tests_per_story=tests_per_story)
+    calls = 0
+
+    calls += 1  # appel nominal (compté même si l'appel échoue)
+    try:
+        raw = client.generate_json(prompt, response_schema=TEST_CASES_SCHEMA)
+    except LLMResponseTruncatedError as exc:
+        budget = min(
+            max(int(client.max_output_tokens or 0), DEFAULT_MAX_OUTPUT_TOKENS) * 2,
+            MAX_OUTPUT_TOKENS_CEILING,
+        )
+        logger.warning(
+            "%s : réponse tronquée, nouvelle tentative avec max_output_tokens=%d",
+            story_id,
+            budget,
+        )
+        warnings.append(
+            f"{story_id} : réponse tronquée, nouvel appel avec un budget de {budget} tokens."
+        )
+        calls += 1
+        raw = client.generate_json(
+            prompt, response_schema=TEST_CASES_SCHEMA, max_output_tokens=budget
+        )
+
+    try:
+        cases = parse_test_cases(raw, {story_id})
+    except InvalidResponseError as exc:
+        logger.warning(
+            "%s : réponse rejetée (reason=%s) : %s", story_id, exc.reason, exc.message
+        )
+        warnings.append(
+            f"{story_id} : réponse rejetée ({exc.reason}) — réparation demandée."
+        )
+        repair_prompt = build_repair_prompt(
+            prompt,
+            defect=_defect_summary(exc),
+            received=str(exc.details or ""),
+            tests_per_story=tests_per_story,
+        )
+        try:
+            calls += 1
+            repaired = client.generate_json(
+                repair_prompt, response_schema=TEST_CASES_SCHEMA, temperature=0.0
+            )
+            cases = parse_test_cases(repaired, {story_id})
+        except InvalidResponseError as second:
+            raise InvalidResponseError(
+                f"{story_id} : {second.message}",
+                hint=second.hint,
+                details=second.details,
+                retryable=second.retryable,
+                reason=second.reason,
+            ) from second
+
+    if len(cases) > tests_per_story:
+        warnings.append(
+            f"{story_id} : {len(cases) - tests_per_story} cas en trop ignorés "
+            f"(limite fixée à {tests_per_story})."
+        )
+        cases = cases[:tests_per_story]
+    if len(cases) < tests_per_story:
+        warnings.append(
+            f"{story_id} : {len(cases)} cas produits au lieu de {tests_per_story} demandés."
+        )
+    if not cases:
+        raise GenerationIncompleteError(
+            f"La génération n'a produit aucun cas exploitable pour {story_id}."
+        )
+    return cases, calls
 
 
 def _finish_generation(
@@ -109,27 +212,10 @@ def generate_for_stories(
             story_id = str(details["id"])
             if progress is not None:
                 progress(index, len(stories), story_id)
-            prompt = build_story_prompt(details, tests_per_story=tests_per_story)
-            calls += 1
-            raw = client.generate_json(prompt)
-            story_warnings: list[str] = []
-            cases = parse_test_cases(
-                raw,
-                {story_id},
-                on_invalid="skip",
-                warnings=story_warnings,
+            cases, story_calls = _generate_cases_for_story(
+                client, details, story_id, tests_per_story, warnings
             )
-            warnings.extend(f"{story_id} : {warning}" for warning in story_warnings)
-            if len(cases) > tests_per_story:
-                warnings.append(
-                    f"{story_id} : {len(cases) - tests_per_story} cas en trop ignorés "
-                    f"(limite fixée à {tests_per_story})."
-                )
-                cases = cases[:tests_per_story]
-            if not cases:
-                raise GenerationIncompleteError(
-                    f"La génération n'a produit aucun cas exploitable pour {story_id}."
-                )
+            calls += story_calls
             collected[story_id] = cases
     except (LLMError, GenerationIncompleteError) as exc:
         logger.warning(
